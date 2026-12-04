@@ -81,4 +81,5 @@ test/.vision-test-config.json
 test/.proactive-test-config.json
 test/.multisource-test-config.json
 test/.context-test-config.json
+test/.preference-test-config.json
 data/snapshots/

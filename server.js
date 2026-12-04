@@ -1652,8 +1652,11 @@ const sourceTracker = require('./source_tracker')({ config, taskLog, broadcast }
 // 第 11 周：多源证据交互上下文（三层 + 有限规则 + 时间窗）
 const contextEngine = require('./context_engine')({ config, sourceTracker, taskLog });
 
+// 第 12 周：显式偏好（确认/纠正/忽略/稍后/恢复默认；版本与回退）
+const preferenceStore = require('./preference_store')({ config, taskLog, broadcast });
+
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
-const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast });
+const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast, preferenceStore });
 
 // 第 8 周：视觉推理（画面可用性/遮挡保底任务；分数语义与拒识、人工纠正）
 const visionAssist = require('./vision_assistant')({
@@ -2167,6 +2170,24 @@ const server = http.createServer(async (req, res) => {
     const a = visionAssist.getAnalysis(id);
     if (!a) return json(res, 404, { error: 'analysis not found' });
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
+  }
+
+  // ---- 第 12 周：用户偏好 ----
+  if (p === '/api/preferences' && req.method === 'GET') {
+    return json(res, 200, preferenceStore.get());
+  }
+
+  // set | snooze | reset | rollback | clear_feedback
+  if (p === '/api/preferences' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = preferenceStore.apply(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 前后对照统计（提醒/抑制/反馈计数）
+  if (p === '/api/preferences/stats' && req.method === 'GET') {
+    return json(res, 200, preferenceStore.getStats());
   }
 
   // ---- 第 11 周：多源证据交互上下文 ----

@@ -397,6 +397,18 @@
         你可以<b>确认</b>（立即创建重拍请求）或<b>忽略</b>；冷却时间内同类事件不重复询问，拒绝后不反复打扰。
         正常画面不打扰。询问不是命令：只有确认才会触发采集。</p>
         <div id="promptList" class="snap-list"><div class="empty">暂无主动询问。</div></div>
+        <h3 style="margin-top:16px">提醒偏好（第 12 周）</h3>
+        <p class="muted">你的选择会被记住（显式偏好，非在线学习）：关闭后不再打扰；稍后到期自动恢复；
+        可恢复默认、回退到任意历史版本、清除本轮反馈。</p>
+        <div class="nl-row">
+          <button id="btnPrefOff" type="button">这次不用提醒</button>
+          <button id="btnPrefSnooze" type="button">稍后（1 分钟）</button>
+          <button id="btnPrefReset" type="button">恢复默认</button>
+          <select id="prefRollbackVer" class="mini-select"></select>
+          <button id="btnPrefRollback" type="button">回退到该版本</button>
+          <button id="btnPrefClear" type="button">清除反馈记录</button>
+        </div>
+        <pre id="prefOut" class="nl-out">加载中…</pre>
         <h3 style="margin-top:16px">首轮完整任务测试（第 9 周）</h3>
         <p class="muted">自动化协议级 T 用例（T01b/T03/T04/T05/T06/T08）；真人同伴测试（T12）另行组织，不补造数据。
         第 16 周用同一 runner 跑第二轮对照。</p>

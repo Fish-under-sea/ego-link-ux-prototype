@@ -10,7 +10,7 @@
 'use strict';
 
 module.exports = function createPromptManager(deps) {
-  const { config, createSnapshotRequest, taskLog, broadcast } = deps;
+  const { config, createSnapshotRequest, taskLog, broadcast, preferenceStore } = deps;
 
   const PROMPTS = new Map();         // prompt_id -> prompt
   const PROMPT_KEEP = 50;
@@ -50,7 +50,17 @@ module.exports = function createPromptManager(deps) {
     if (label !== 'occluded') return null;
 
     const now = Date.now();
+    // 第 12 周：显式偏好优先（关闭/稍后 → 不打扰），其次冷却
+    if (preferenceStore) {
+      const allow = preferenceStore.allows('retake_prompt');
+      if (!allow.allowed) {
+        preferenceStore.countSuppressed(allow.reason);
+        if (taskLog) taskLog('prompt_suppressed', { analysis_id: analysis.analysis_id, reason: allow.reason });
+        return null;
+      }
+    }
     if (now - lastPromptAt < cooldownMs()) {
+      if (preferenceStore) preferenceStore.countSuppressed('cooldown');
       if (taskLog) taskLog('prompt_suppressed', { analysis_id: analysis.analysis_id, reason: 'cooldown', remaining_ms: cooldownMs() - (now - lastPromptAt) });
       return null;
     }
@@ -67,6 +77,7 @@ module.exports = function createPromptManager(deps) {
     PROMPTS.set(p.prompt_id, p);
     while (PROMPTS.size > PROMPT_KEEP) PROMPTS.delete(PROMPTS.keys().next().value);
     lastPromptAt = now;
+    if (preferenceStore) preferenceStore.countCreated();
     if (taskLog) taskLog('prompt_created', { prompt_id: p.prompt_id, analysis_id: p.analysis_id, trigger: p.trigger });
     pushPrompt(p);
     return p;
@@ -84,11 +95,13 @@ module.exports = function createPromptManager(deps) {
       p.status = 'confirmed';
       p.followup_request_id = s.request_id;
       p.responded_at = Date.now();
+      if (preferenceStore) preferenceStore.recordFeedback({ action: 'confirm', prompt_id: id, kind: p.kind });
       if (taskLog) taskLog('prompt_confirmed', { prompt_id: id, followup_request_id: s.request_id });
     } else if (action === 'ignore') {
       p.status = 'ignored';
       p.responded_at = Date.now();
       lastPromptAt = Date.now();   // 忽略同样进入冷却：不反复打扰
+      if (preferenceStore) preferenceStore.recordFeedback({ action: 'ignore', prompt_id: id, kind: p.kind });
       if (taskLog) taskLog('prompt_ignored', { prompt_id: id });
     } else {
       return { ok: false, error: '无效回应：confirm（重拍）或 ignore（忽略）。' };

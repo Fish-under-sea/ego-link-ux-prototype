@@ -1898,6 +1898,47 @@ connect();
 
   refresh();
   setInterval(refresh, 5000);
+
+  /* 第 12 周：偏好管理（关闭/稍后/恢复默认/回退/清除反馈） */
+  const prefOut = document.getElementById('prefOut');
+  async function refreshPrefs() {
+    if (!prefOut) return;
+    try {
+      const d = await (await fetch('/api/preferences')).json();
+      const NLJ3 = String.fromCharCode(10);
+      const L = ['当前偏好（版本 v' + d.version + '）：' + JSON.stringify(d.preferences)];
+      if (d.snooze_until && Object.keys(d.snooze_until).length) {
+        for (const [k, t] of Object.entries(d.snooze_until)) {
+          if (t > Date.now()) L.push('稍后：' + k + ' 至 ' + new Date(t).toISOString());
+        }
+      }
+      L.push('最近反馈：' + (d.feedback.length ? d.feedback.slice(0, 5).map((f) => f.action + (f.key ? '(' + f.key + ')' : '')).join('、') : '无'));
+      L.push('历史版本：' + d.history.slice(0, 8).map((h) => 'v' + h.version).join(' ← '));
+      prefOut.textContent = L.join(NLJ3);
+      const sel = document.getElementById('prefRollbackVer');
+      if (sel) sel.innerHTML = d.history.map((h) => '<option value="' + h.version + '">v' + h.version + '（' + (h.reason || '') + '）</option>').join('');
+    } catch (_) {}
+  }
+  async function prefAct(body) {
+    try {
+      await fetch('/api/preferences', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      refreshPrefs(); refresh();
+    } catch (_) {}
+  }
+  const pOff = document.getElementById('btnPrefOff');
+  const pSnooze = document.getElementById('btnPrefSnooze');
+  const pReset = document.getElementById('btnPrefReset');
+  const pRollback = document.getElementById('btnPrefRollback');
+  const pClear = document.getElementById('btnPrefClear');
+  if (pOff) pOff.addEventListener('click', () => prefAct({ action: 'set', key: 'retake_prompt', value: false, reason: '这次不用提醒' }));
+  if (pSnooze) pSnooze.addEventListener('click', () => prefAct({ action: 'snooze', key: 'retake_prompt', ms: 60000 }));
+  if (pReset) pReset.addEventListener('click', () => prefAct({ action: 'reset' }));
+  if (pRollback) pRollback.addEventListener('click', () => {
+    const sel = document.getElementById('prefRollbackVer');
+    if (sel && sel.value) prefAct({ action: 'rollback', version: Number(sel.value) });
+  });
+  if (pClear) pClear.addEventListener('click', () => prefAct({ action: 'clear_feedback' }));
+  refreshPrefs();
 })();
 
 /* ---------- 第 10 周：多源状态页 ---------- */
