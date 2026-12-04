@@ -1484,9 +1484,14 @@ connect();
   function renderNl(d) {
     const L = [];
     L.push('[' + (d.mode || '?') + (d.fallback ? '，语言服务不可达→回退基线' : '') + '] 意图=' + d.intent + (d.tool ? '  工具=' + d.tool : ''));
+    if (d.session_id) L.push('会话=' + d.session_id + '（' + (d.session_status || '?') + '）');
     L.push('');
     L.push(d.reply || '(无回复)');
-    if (d.clarify && d.clarify.length) { L.push(''); L.push('可选操作：' + d.clarify.join(' ／ ')); }
+    if (d.clarify && d.clarify.length) {
+      L.push(''); L.push('可选操作：' + d.clarify.join(' ／ '));
+      // 第 6 周：澄清可二选一 / 重新输入 / 停止
+      showClarify(d.session_id);
+    } else { hideClarify(); }
     const e = d.evidence || null;
     if (e) {
       if (e.value && Object.keys(e.value).length) { L.push(''); L.push('证据数值：' + JSON.stringify(e.value)); }
@@ -1510,6 +1515,39 @@ connect();
   }
   btn.addEventListener('click', send);
   input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') send(); });
+
+  /* 第 6 周：澄清选项 / 停止按钮（有限多轮上下文） */
+  const row = document.getElementById('nlClarifyRow');
+  function hideClarify() { if (row) row.classList.add('hidden'); }
+  function showClarify(sid) {
+    if (!row) return;
+    row.classList.remove('hidden');
+    row.dataset.sid = sid || '';
+  }
+  async function clarifyAct(body) {
+    const sid = row ? row.dataset.sid : '';
+    if (!sid) return;
+    out.textContent = '处理中…';
+    try {
+      const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ session_id: sid }, body)) });
+      renderNl(await r.json());
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  }
+  const c1 = document.getElementById('nlChoice1');
+  const c2 = document.getElementById('nlChoice2');
+  const cs = document.getElementById('nlStop');
+  if (c1) c1.addEventListener('click', () => clarifyAct({ choice: 1 }));
+  if (c2) c2.addEventListener('click', () => clarifyAct({ choice: 2 }));
+  if (cs) cs.addEventListener('click', async () => {
+    const sid = row ? row.dataset.sid : '';
+    if (!sid) return;
+    try {
+      const r = await fetch('/api/voice/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: sid }) });
+      const d = await r.json();
+      out.textContent = d.ok ? '已停止本会话。迟到结果将被隔离，不会播报或执行。' : ('停止失败：' + (d.error || ''));
+      hideClarify();
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  });
 })();
 
 
@@ -1561,9 +1599,13 @@ connect();
   function renderVoice(d) {
     const L = [];
     L.push('阶段=' + d.stage + (d.voice_id ? '  voice_id=' + d.voice_id : ''));
+    if (d.session_id) L.push('会话=' + d.session_id + (d.session_status ? '（' + d.session_status + '）' : ''));
     if (d.transcript) L.push('识别文本：' + d.transcript);
     L.push('');
     L.push(d.reply || '(无回复)');
+    // 第 6 周：语音澄清同样可二选一 / 停止
+    if (d.task && d.task.intent === 'clarify' && d.task.session_id) showVoiceClarify(d.task.session_id);
+    else hideVoiceClarify();
     if (d.task && d.task.evidence) {
       const e = d.task.evidence;
       L.push('');
@@ -1638,4 +1680,37 @@ connect();
   btn.addEventListener('mouseleave', stop);
   btn.addEventListener('touchstart', (e) => { e.preventDefault(); start(); });
   btn.addEventListener('touchend', (e) => { e.preventDefault(); stop(); });
+
+  /* 第 6 周：语音澄清选项与停止（执行中取消 → 迟到结果隔离；播报中停止 → 前端 cancel） */
+  const vrow = document.getElementById('voiceClarifyRow');
+  function hideVoiceClarify() { if (vrow) vrow.classList.add('hidden'); }
+  function showVoiceClarify(sid) { if (vrow) { vrow.classList.remove('hidden'); vrow.dataset.sid = sid; } }
+  async function voiceClarify(body) {
+    const sid = vrow ? vrow.dataset.sid : '';
+    if (!sid) return;
+    setStage('executing');
+    try {
+      const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ session_id: sid }, body)) });
+      const d = await r.json();
+      if (d.ok === false) { out.textContent = d.error || '会话不可用'; hideVoiceClarify(); setStage(null); return; }
+      renderVoice({ stage: 'done', reply: d.reply, task: d, session_id: d.session_id, session_status: d.session_status, tts: { location: 'browser', available: true } });
+      if (d.intent !== 'clarify') speak({ reply: d.reply, tts: null });
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  }
+  const vc1 = document.getElementById('voiceChoice1');
+  const vc2 = document.getElementById('voiceChoice2');
+  const vs = document.getElementById('voiceStop');
+  if (vc1) vc1.addEventListener('click', () => voiceClarify({ choice: 1 }));
+  if (vc2) vc2.addEventListener('click', () => voiceClarify({ choice: 2 }));
+  if (vs) vs.addEventListener('click', async () => {
+    const sid = vrow ? vrow.dataset.sid : '';
+    if (window.speechSynthesis) speechSynthesis.cancel();
+    if (!sid) { setStage(null); return; }
+    try {
+      const r = await fetch('/api/voice/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: sid }) });
+      const d = await r.json();
+      out.textContent = d.ok ? '已停止。迟到结果将被隔离，不会重新播报或触发动作。' : ('停止失败：' + (d.error || ''));
+    } catch (err) { out.textContent = '请求失败：' + err; }
+    hideVoiceClarify(); setStage(null);
+  });
 })();

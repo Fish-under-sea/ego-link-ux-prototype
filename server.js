@@ -317,17 +317,69 @@ function publicRequest(r) {
     observation: r.observation || null,
     error: r.error || null,
     note: r.note || null,
+    // 第 6 周：取消与迟到隔离
+    cancelled_at: r.cancelled_at || null,
+    cancel_reason: r.cancel_reason || null,
+    late_observation: !!r.late_observation,
+    late_observation_at: r.late_observation_at || null,
   };
 }
 
 function pushRequest(r) { broadcast({ type: 'collect', request: publicRequest(r) }); }
 
 function trimRequests() {
-  while (REQUESTS.size > REQUEST_KEEP) REQUESTS.delete(REQUESTS.keys().next().value);
+  // 终态请求多保留一会儿：迟到观测可能在取消/超时后数秒才到，
+  // 需要原请求对象仍在内存里才能打上 late 标记（第 6 周隔离语义）。
+  while (REQUESTS.size > REQUEST_KEEP) {
+    const oldestKey = REQUESTS.keys().next().value;
+    const oldest = REQUESTS.get(oldestKey);
+    const terminal = ['completed', 'timeout', 'failed', 'cancelled'].includes(oldest.status);
+    const young = Date.now() - oldest.created_at < 60000;
+    if (terminal && young && REQUESTS.size <= REQUEST_KEEP + 30) break;
+    REQUESTS.delete(oldestKey);
+  }
 }
 
 function recentRequests(n = 20) {
   return [...REQUESTS.values()].slice(-n).reverse().map(publicRequest);
+}
+
+/* ------------------------------------------------------------------ */
+/* 第 6 周：任务时序日志 + 取消 / 迟到结果隔离                          */
+/*                                                                     */
+/*   - 所有关键事件带 request_id / session_id 关联，同一服务端时钟；    */
+/*   - 取消：状态置 cancelled，尝试下发 stop_collect（板端固件待支持，  */
+/*     未支持时板端仍会执行，但服务端隔离其迟到结果，不复活任务）；      */
+/*   - 迟到观测：数据照常落盘为历史记录，但绝不改写已取消/超时请求。    */
+/* ------------------------------------------------------------------ */
+const TASK_LOG_MAX = 400;
+const taskLogEntries = [];
+let onRequestFinalHook = null;   // nl_assistant 注入：请求终态时对齐会话状态
+
+function taskLog(ev, detail) {
+  const e = Object.assign({ at: Date.now(), event: ev }, detail || {});
+  taskLogEntries.push(e);
+  if (taskLogEntries.length > TASK_LOG_MAX) taskLogEntries.shift();
+  broadcast({ type: 'task-log', entry: e });
+}
+
+/** 取消一个采集请求（用户停止）。返回是否真的处于可取消状态。 */
+function cancelCollectRequest(request_id, reason) {
+  const r = REQUESTS.get(request_id);
+  if (!r) return false;
+  if (['completed', 'timeout', 'failed', 'cancelled'].includes(r.status)) return false;
+  if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+  r.status = 'cancelled';
+  r.cancelled_at = Date.now();
+  r.cancel_reason = reason || 'user-stop';
+  r.note = '用户已停止本任务。设备若仍回传结果，将作为迟到观测隔离（数据留档，不改写本请求）。';
+  // 尽力通知板端停止（固件支持 stop_collect 时生效；不支持则靠服务端隔离）
+  const sent = sendCommand({ cmd: 'stop_collect', request_id }, r.device_id);
+  r.stop_cmd_sent = sent;
+  taskLog('cancelled', { request_id, reason: r.cancel_reason, stop_cmd_sent: sent });
+  pushRequest(r);
+  if (onRequestFinalHook) onRequestFinalHook(request_id, 'cancelled');
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -409,6 +461,7 @@ function createCollectRequest() {
   };
   REQUESTS.set(r.request_id, r);
   trimRequests();
+  taskLog('created', { request_id: r.request_id, device_id: r.device_id });
   pushRequest(r);
 
   const sent = sendCommand({ cmd: 'collect_once', request_id: r.request_id }, r.device_id);
@@ -416,6 +469,7 @@ function createCollectRequest() {
     r.status = 'dispatched';
     r.dispatched_at = Date.now();
     r.channel = (port && port.isOpen) ? 'serial' : 'wifi';
+    taskLog('dispatched', { request_id: r.request_id, channel: r.channel });
     r.timer = setTimeout(() => onRequestTimeout(r.request_id), collectTimeoutMs());
   } else if (config.mockDevice) {
     // 模拟板端：明确标注 simulated，绝不冒充实物命令
@@ -462,12 +516,17 @@ function onDeviceAck(request_id, status, seq, simulated) {
   }
   const r = REQUESTS.get(request_id);
   if (!r) return;
-  if (r.status === 'completed' || r.status === 'timeout' || r.status === 'failed') return;
+  if (['completed', 'timeout', 'failed', 'cancelled'].includes(r.status)) {
+    // 迟到回执：只留痕，不复活终态请求
+    taskLog('late_ack', { request_id, status: r.status });
+    return;
+  }
   r.status = 'acked';
   r.acked_at = Date.now();
   r.ack_status = status || 'received';
   if (simulated) r.simulated = true;
   if (typeof seq === 'number') r.ack_seq = seq;
+  taskLog('acked', { request_id, seq: r.ack_seq ?? null });
   pushRequest(r);
 }
 
@@ -475,7 +534,15 @@ function onDeviceAck(request_id, status, seq, simulated) {
 function onObservation(request_id, fields, recvTs, seqOverride, simulated) {
   const r = REQUESTS.get(request_id);
   if (!r) return;
-  if (r.status === 'completed' || r.status === 'timeout') return;
+  if (['completed', 'timeout', 'cancelled', 'failed'].includes(r.status)) {
+    // 第 6 周：迟到结果隔离 —— 数据本身已在 handleLine 落盘为历史记录，
+    // 但绝不改写终态请求（取消/超时后不复活、不播报、不覆盖新任务）。
+    r.late_observation = true;
+    r.late_observation_at = recvTs;
+    taskLog('late_observation', { request_id, status: r.status, seq: typeof seqOverride === 'number' ? seqOverride : null });
+    pushRequest(r);
+    return;
+  }
   if (r.timer) { clearTimeout(r.timer); r.timer = null; }
 
   const seq = typeof seqOverride === 'number' ? seqOverride
@@ -491,18 +558,22 @@ function onObservation(request_id, fields, recvTs, seqOverride, simulated) {
   r.seq_observed = seq;
   r.observation = { recv_ts: recvTs, seq, fields, checks };
   if (simulated) r.simulated = true;
+  taskLog('completed', { request_id, seq, ms_since_created: recvTs - r.created_at });
   pushRequest(r);
+  if (onRequestFinalHook) onRequestFinalHook(request_id, 'completed');
 }
 
 /* 超时：不把旧值标成本次完成，也不判定硬件故障 */
 function onRequestTimeout(request_id) {
   const r = REQUESTS.get(request_id);
-  if (!r || r.status === 'completed') return;
+  if (!r || ['completed', 'cancelled'].includes(r.status)) return;
   r.timer = null;
   r.status = 'timeout';
   r.timeout_at = Date.now();
   r.note = '未在限定时间内收到本次新观测。超时≠硬件故障，也不代表旧值有效。';
+  taskLog('timeout', { request_id });
   pushRequest(r);
+  if (onRequestFinalHook) onRequestFinalHook(request_id, 'timeout');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1341,7 +1412,9 @@ function json(res, code, obj) {
 
 nlAssist = require('./nl_assistant')({
   config, readRecords, createCollectRequest, REQUESTS, state, collectTimeoutMs,
+  taskLog, cancelCollectRequest,
 });
+onRequestFinalHook = nlAssist.onRequestFinal;
 
 // 第 5 周：语音链路（ASR/TTS 适配槽 + 会话留痕）；密钥只留服务端环境变量
 const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast });
@@ -1562,7 +1635,43 @@ const server = http.createServer(async (req, res) => {
 
   // 语音会话留痕（voice_id + 阶段时间戳，第 6 周时序测量复用）
   if (p === '/api/voice/sessions' && req.method === 'GET') {
-    return json(res, 200, { ok: true, sessions: voiceAssist.recentSessions(20) });
+    return json(res, 200, { ok: true, sessions: voiceAssist.recentSessions(20), nl_sessions: nlAssist.recentNlSessions(20) });
+  }
+
+  // ---- 第 6 周：任务澄清与停止 ----
+  // 异步任务入口：立即返回 request_id/session_id，可中途停止（区别于同步 /api/ask）
+  if (p === '/api/voice/task' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = nlAssist.startTask(body);
+    if (!out.async) {
+      // 查询类任务同步完成即可
+      const r = await nlAssist.ask(body);
+      return json(res, 200, Object.assign({ ok: true }, r));
+    }
+    return json(res, 200, Object.assign({ ok: true }, out));
+  }
+
+  // 停止：澄清中关闭会话；执行中取消底层请求并隔离迟到结果；播报由前端停止
+  if (p === '/api/voice/stop' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    if (body.request_id && !body.session_id) {
+      const ok = cancelCollectRequest(String(body.request_id), 'user-stop');
+      return json(res, ok ? 200 : 404, ok ? { ok: true, cancelled: true, request_id: body.request_id } : { ok: false, error: '请求不存在或已处于终态。' });
+    }
+    const out = nlAssist.stopSession(String(body.session_id || ''));
+    return json(res, out.ok ? 200 : 404, out);
+  }
+
+  // 任务时序日志（request_id/session_id 关联；同一服务端时钟，响应时间可计算）
+  if (p === '/api/task-log' && req.method === 'GET') {
+    const rid = url.searchParams.get('request_id');
+    const sid = url.searchParams.get('session_id');
+    let entries = taskLogEntries;
+    if (rid) entries = entries.filter((e) => e.request_id === rid);
+    if (sid) entries = entries.filter((e) => e.session_id === sid);
+    return json(res, 200, { ok: true, count: entries.length, entries: entries.slice(-200) });
   }
 
   // ---- 远程采集：创建一次请求并下发 ----

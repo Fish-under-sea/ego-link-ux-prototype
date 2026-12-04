@@ -316,6 +316,11 @@
           <input id="nlInput" type="text" placeholder="例如：查看上次数据 / 重新采集一次 / 告诉我 GPS 坐标" />
           <button id="nlSend" type="button">发送</button>
         </div>
+        <div id="nlClarifyRow" class="nl-row hidden">
+          <button id="nlChoice1" type="button">1) 查看上次数据</button>
+          <button id="nlChoice2" type="button">2) 重新采集一次</button>
+          <button id="nlStop" type="button">停止</button>
+        </div>
         <pre id="nlOut" class="nl-out">等待输入…</pre>
       </div>
     </section>
@@ -330,6 +335,11 @@
         <div class="nl-row">
           <button id="btnTalk" type="button">🎤 按住说话（松开结束）</button>
           <button id="btnSpeakStop" type="button" disabled>停止播报</button>
+        </div>
+        <div id="voiceClarifyRow" class="nl-row hidden">
+          <button id="voiceChoice1" type="button">1) 查看上次数据</button>
+          <button id="voiceChoice2" type="button">2) 重新采集一次</button>
+          <button id="voiceStop" type="button">停止任务</button>
         </div>
         <div id="voiceStages" class="voice-stages">
           <span class="vstage" data-s="recording">① 录音</span>

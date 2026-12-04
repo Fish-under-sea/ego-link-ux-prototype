@@ -40,7 +40,51 @@ function fmtVal(fields, sensor) {
 }
 
 module.exports = function createNlAssistant(deps) {
-  const { config, readRecords, createCollectRequest, REQUESTS, state, collectTimeoutMs } = deps;
+  const { config, readRecords, createCollectRequest, REQUESTS, state, collectTimeoutMs,
+    taskLog, cancelCollectRequest } = deps;
+
+  /* ---------- 第 6 周：有限多轮任务上下文 ----------
+   * 只保留最近 N 个会话；澄清中的会话记住原话与候选动作，
+   * 用户可「二选一 / 重新输入 / 停止」。停止后迟到结果由请求层隔离。 */
+  const SESSION_KEEP = 20;
+  const NL_SESSIONS = new Map();     // session_id -> { status, text, device, sensor, created_at, updated_at, request_id }
+  let sessionCounter = 0;
+
+  function newSessionId() {
+    sessionCounter = (sessionCounter % 9999) + 1;
+    return `sess-${Date.now()}-${String(sessionCounter).padStart(4, '0')}`;
+  }
+
+  function createSession(fields) {
+    const s = Object.assign({
+      session_id: newSessionId(), status: 'active', text: null, device: null, sensor: 'acc',
+      request_id: null, created_at: Date.now(), updated_at: Date.now(),
+    }, fields || {});
+    NL_SESSIONS.set(s.session_id, s);
+    while (NL_SESSIONS.size > SESSION_KEEP) NL_SESSIONS.delete(NL_SESSIONS.keys().next().value);
+    return s;
+  }
+
+  function getSession(id) { return NL_SESSIONS.get(id) || null; }
+
+  function logTask(ev, detail) {
+    if (taskLog) taskLog(ev, detail);
+  }
+
+  /** 停止会话：澄清中→关闭；执行中→取消底层采集请求（迟到结果被隔离） */
+  function stopSession(id) {
+    const s = NL_SESSIONS.get(id);
+    if (!s) return { ok: false, error: '会话不存在或已过期：' + id };
+    if (s.status === 'cancelled') return { ok: true, cancelled: true, session_id: id, note: '该会话此前已停止。' };
+    s.status = 'cancelled';
+    s.updated_at = Date.now();
+    let requestCancelled = false;
+    if (s.request_id && cancelCollectRequest) {
+      requestCancelled = !!cancelCollectRequest(s.request_id, 'user-stop');
+    }
+    logTask('session_stopped', { session_id: id, request_id: s.request_id, request_cancelled: requestCancelled });
+    return { ok: true, cancelled: true, session_id: id, request_id: s.request_id, request_cancelled: requestCancelled };
+  }
 
   function knownDevices() {
     const set = new Set();
@@ -137,18 +181,23 @@ module.exports = function createNlAssistant(deps) {
     return { evidence, reply };
   }
 
-  async function toolRequestCollect(device) {
+  async function toolRequestCollect(device, sess) {
     const r = createCollectRequest();
     const rid = r.request_id;
+    if (sess) { sess.request_id = rid; sess.status = 'executing'; }
+    logTask('collect_created', { session_id: sess ? sess.session_id : null, request_id: rid });
     const deadline = Date.now() + (collectTimeoutMs() || 8000) + 1500;
     let cur = REQUESTS.get(rid);
     while (Date.now() < deadline) {
       cur = REQUESTS.get(rid);
-      if (cur && ['completed', 'timeout', 'failed'].includes(cur.status)) break;
+      if (cur && ['completed', 'timeout', 'failed', 'cancelled'].includes(cur.status)) break;
       await new Promise((res2) => setTimeout(res2, 200));
     }
     cur = REQUESTS.get(rid) || cur;
     const stage = cur ? cur.status : 'failed';
+    if (stage === 'cancelled') {
+      return { evidence: { request_id: rid, stage, observation: null }, reply: '任务已被用户停止（请求 ' + rid + '）。迟到的设备结果将被隔离，不会播报或执行。' };
+    }
     if (stage === 'completed') {
       const obs = cur.observation && (cur.observation.fields || cur.observation);
       const reply = '已收到本次新观测（request_id=' + rid + '，seq ' + (cur.seq_observed ?? '?') + '）：' +
@@ -162,7 +211,24 @@ module.exports = function createNlAssistant(deps) {
 
   /* ---------- 入口 ---------- */
   async function ask(body) {
-    const text = String((body && body.text) || '');
+    body = body || {};
+
+    // 第 6 周：会话延续（澄清后二选一 / 重新输入）
+    let sess = null;
+    if (body.session_id) {
+      sess = getSession(String(body.session_id));
+      if (!sess) return { ok: false, error: '会话不存在或已过期：' + body.session_id };
+      if (sess.status === 'cancelled') return { ok: false, error: '该会话已取消/停止，不能继续执行。请重新发起。' };
+      if (sess.status === 'done') return { ok: false, error: '该会话已完成。请重新发起新任务。' };
+      if (body.choice != null) {
+        const c = Number(body.choice);
+        if (c === 1) body = Object.assign({}, body, { text: '查看上次数据' });
+        else if (c === 2) body = Object.assign({}, body, { text: '重新采集一次' });
+        else return { ok: false, error: '无效选项：请选 1（查询）或 2（采集），或重新输入。' };
+      }
+    }
+
+    const text = String(body.text || '');
     let mode = 'rule';
     let fallback = false;
     let nlu = null;
@@ -177,10 +243,13 @@ module.exports = function createNlAssistant(deps) {
     if (!nlu) nlu = ruleNlu(text);
 
     // 设备范围校验（显式参数优先于文本抽取）
-    let device = body && body.device ? String(body.device) : (nlu.device || null);
+    let device = body.device ? String(body.device) : (nlu.device || null);
     if (device && !knownDevices().has(device)) {
+      if (!sess) sess = createSession({ text, device, sensor: nlu.sensor || 'acc' });
+      sess.status = 'done'; sess.updated_at = Date.now();
       return {
         ok: true, mode, fallback, intent: 'refuse', tool: null,
+        session_id: sess.session_id, session_status: 'done',
         params: { device, sensor: nlu.sensor || 'acc' },
         reply: '设备 ' + device + ' 不在本组已知设备范围内（已知：' +
           [...knownDevices()].join(', ') + ' 或空）。越界请求不执行。',
@@ -191,28 +260,81 @@ module.exports = function createNlAssistant(deps) {
     const sensor = nlu.sensor || 'acc';
     const params = { device, sensor };
 
+    // 会话：延续既有会话，或为本次输入新建（有限上下文，只记必要字段）
+    if (!sess) sess = createSession({ text, device, sensor });
+    sess.text = text; sess.device = device; sess.sensor = sensor; sess.updated_at = Date.now();
+    const sid = sess.session_id;
+    logTask('ask', { session_id: sid, intent: nlu.intent, text: text.slice(0, 80) });
+
+    const finish = (out) => {
+      if (out.intent === 'clarify') { sess.status = 'clarifying'; }
+      else { sess.status = 'done'; }
+      sess.updated_at = Date.now();
+      return Object.assign({ session_id: sid, session_status: sess.status }, out);
+    };
+
     if (nlu.intent === 'refuse') {
-      return { ok: true, mode, fallback, intent: 'refuse', tool: null, params, refused: true, evidence: null, reply: nlu.reason + ' 可用的受限工具只有：查询已保存记录、请求一次新采集。' };
+      return finish({ ok: true, mode, fallback, intent: 'refuse', tool: null, params, refused: true, evidence: null, reply: nlu.reason + ' 可用的受限工具只有：查询已保存记录、请求一次新采集。' });
     }
     if (nlu.intent === 'clarify') {
-      return {
+      return finish({
         ok: true, mode, fallback, intent: 'clarify', tool: null, params,
         clarify: ['查看最近一次已保存的记录', '请求设备立即采集一次新数据'],
-        reply: '这句话既可以理解为查询旧记录，也可以理解为请求新采集。请二选一：1) 查看上次数据；2) 重新采集一次。',
+        reply: '这句话既可以理解为查询旧记录，也可以理解为请求新采集。请二选一：1) 查看上次数据；2) 重新采集一次。也可以重新输入，或点「停止」取消。',
         evidence: null,
-      };
+      });
     }
     if (nlu.intent === 'query') {
       const out = toolQueryLatest(device, sensor);
+      logTask('query_done', { session_id: sid, missing: !!out.missing });
       if (out.missing) {
-        return { ok: true, mode, fallback, intent: 'query', tool: 'query_latest', params, refused: false, evidence: { missing: true, device_id: device, sensor }, reply: out.reply };
+        return finish({ ok: true, mode, fallback, intent: 'query', tool: 'query_latest', params, refused: false, evidence: { missing: true, device_id: device, sensor }, reply: out.reply });
       }
-      return { ok: true, mode, fallback, intent: 'query', tool: 'query_latest', params, evidence: out.evidence, reply: out.reply };
+      return finish({ ok: true, mode, fallback, intent: 'query', tool: 'query_latest', params, evidence: out.evidence, reply: out.reply });
     }
     // collect
-    const out = await toolRequestCollect(device);
-    return { ok: true, mode, fallback, intent: 'collect', tool: 'request_collect', params, evidence: out.evidence, reply: out.reply };
+    const out = await toolRequestCollect(device, sess);
+    return finish({ ok: true, mode, fallback, intent: 'collect', tool: 'request_collect', params, evidence: out.evidence, reply: out.reply });
   }
 
-  return { ask, ruleNlu };
+  /** 第 6 周：异步任务入口 —— 立即返回 request_id，结果经 WS/轮询获取，可中途停止 */
+  function startTask(body) {
+    body = body || {};
+    const text = String(body.text || '');
+    const nlu = ruleNlu(text);
+    if (nlu.intent !== 'collect') {
+      // 非采集任务无需异步：直接同步完成（查询很快）
+      return { async: false, note: '该意图走同步入口 /api/ask' };
+    }
+    const device = body.device || state.deviceId || config.expectedDeviceId || null;
+    const sess = createSession({ text, device, sensor: nlu.sensor || 'acc' });
+    const r = createCollectRequest();
+    sess.request_id = r.request_id;
+    sess.status = 'executing';
+    logTask('task_started', { session_id: sess.session_id, request_id: r.request_id });
+    return { async: true, session_id: sess.session_id, request_id: r.request_id, status: r.status };
+  }
+
+  function publicSession(s) {
+    return {
+      session_id: s.session_id, status: s.status, text: s.text, device: s.device,
+      sensor: s.sensor, request_id: s.request_id, created_at: s.created_at, updated_at: s.updated_at,
+    };
+  }
+
+  function recentNlSessions(n = 20) {
+    return [...NL_SESSIONS.values()].slice(-n).reverse().map(publicSession);
+  }
+
+  /** 请求终态回调（server.js 调用）：把会话状态与任务结果对齐 */
+  function onRequestFinal(request_id, status) {
+    for (const s of NL_SESSIONS.values()) {
+      if (s.request_id === request_id && s.status === 'executing') {
+        s.status = status === 'completed' ? 'done' : (status === 'cancelled' ? 'cancelled' : 'done');
+        s.updated_at = Date.now();
+      }
+    }
+  }
+
+  return { ask, ruleNlu, startTask, stopSession, getSession, recentNlSessions, onRequestFinal };
 };
