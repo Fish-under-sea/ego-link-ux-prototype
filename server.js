@@ -1649,6 +1649,9 @@ const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast }
 // 第 10 周：多源观测与当前状态（观测 ≠ 状态；未尝试/失败/成功/陈旧/no_fix）
 const sourceTracker = require('./source_tracker')({ config, taskLog, broadcast });
 
+// 第 11 周：多源证据交互上下文（三层 + 有限规则 + 时间窗）
+const contextEngine = require('./context_engine')({ config, sourceTracker, taskLog });
+
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
 const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast });
 
@@ -2164,6 +2167,12 @@ const server = http.createServer(async (req, res) => {
     const a = visionAssist.getAnalysis(id);
     if (!a) return json(res, 404, { error: 'analysis not found' });
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
+  }
+
+  // ---- 第 11 周：多源证据交互上下文 ----
+  // 三层对照：原始观测 → 派生状态 → 交互决策（已知事实＋待确认追问）
+  if (p === '/api/context' && req.method === 'GET') {
+    return json(res, 200, Object.assign({ ok: true }, contextEngine.build()));
   }
 
   // ---- 第 10 周：多源状态 ----

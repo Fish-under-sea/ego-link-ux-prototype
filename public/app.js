@@ -1935,4 +1935,32 @@ connect();
   }
   refresh();
   setInterval(refresh, 2000);
+
+  /* 第 11 周：三层上下文对照（观测 → 派生状态 → 交互决策） */
+  const ctxOut = document.getElementById('contextOut');
+  if (ctxOut) {
+    const NLJ2 = String.fromCharCode(10);
+    async function refreshCtx() {
+      try {
+        const d = await (await fetch('/api/context')).json();
+        const L = ['规则版本=' + d.rules_version + '  时间窗=' + d.decision.window_ms + 'ms', '',
+          '【交互决策】' + d.decision.summary];
+        if (d.decision.questions && d.decision.questions.length) {
+          L.push(''); L.push('待确认追问：');
+          for (const q of d.decision.questions) L.push('  · ' + q);
+        }
+        L.push(''); L.push('【派生状态】（basis: observation=观测推断 / model=模型推断）');
+        for (const [k, v] of Object.entries(d.derived || {})) {
+          L.push('  ' + k + '=' + JSON.stringify(v.value) + '  basis=' + v.basis + (v.stale ? '  [陈旧]' : '') + (v.no_fix ? '  [no_fix]' : '') + '  规则=' + v.rule);
+        }
+        L.push(''); L.push('【原始观测】');
+        for (const [k, v] of Object.entries(d.observations || {})) {
+          L.push('  ' + k + ': ' + v.state + (v.age_ms != null ? '  年龄=' + v.age_ms + 'ms' : '') + '  来源=' + v.source_kind + (v.in_window ? '' : '  [超窗]'));
+        }
+        ctxOut.textContent = L.join(NLJ2);
+      } catch (_) {}
+    }
+    refreshCtx();
+    setInterval(refreshCtx, 3000);
+  }
 })();

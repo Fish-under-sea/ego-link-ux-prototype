@@ -414,6 +414,10 @@
         区分 <b>未尝试 / 成功 / 陈旧 / 无有效解(no_fix) / 失败</b>；陈旧保留最后值与原时间，不判故障；
         no_fix 不等于模块故障；补传按原观测时间解释为历史，不冒充当前。缺失源不补造数据。</p>
         <div id="sourcesGrid" class="sources-grid"><div class="empty">加载中…</div></div>
+        <h3 style="margin-top:16px">交互上下文（第 11 周）</h3>
+        <p class="muted">三层对照：<b>原始观测 → 派生状态 → 交互决策</b>。有限规则＋时间窗关联；
+        已知事实引用证据来源与更新时间，不确定处给出追问；模型推断与观测区分（basis），遮挡不解释为危险。</p>
+        <pre id="contextOut" class="nl-out">加载中…</pre>
         <p class="hint">GNSS/网络事件经 <code>/api/source-event</code> 上报（板端固件或脱敏回放，来源标注 live/replay）；
         IMU 走既有数据帧；视觉来自第 8 周分析。本板无 GNSS 模块——定位源用于时序教学（回放），如实标注。</p>
       </div>
