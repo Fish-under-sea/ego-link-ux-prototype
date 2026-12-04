@@ -1325,7 +1325,8 @@ function readBody(req) {
     let body = '';
     req.on('data', (c) => {
       body += c;
-      if (body.length > 1e6) { req.destroy(); reject(new Error('payload too large')); }
+      if (body.length > 1e6 && !String(req.url || '').startsWith('/api/voice/')) { req.destroy(); reject(new Error('payload too large')); }
+      if (body.length > 8e6) { req.destroy(); reject(new Error('payload too large')); } // 语音音频上限 8MB（base64 后）
     });
     req.on('end', () => resolve(body));
     req.on('error', reject);
@@ -1342,9 +1343,17 @@ nlAssist = require('./nl_assistant')({
   config, readRecords, createCollectRequest, REQUESTS, state, collectTimeoutMs,
 });
 
+// 第 5 周：语音链路（ASR/TTS 适配槽 + 会话留痕）；密钥只留服务端环境变量
+const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast });
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
+
+  // 第 5 周：语音能力清单（须在静态路由之前，路径含 /api/）
+  if (p === '/api/voice/capabilities' && req.method === 'GET') {
+    return json(res, 200, Object.assign({ ok: true }, voiceAssist.capabilities()));
+  }
 
   if (p === '/ws' || p === '/ws/') { res.writeHead(426); return res.end(); }
 
@@ -1518,6 +1527,42 @@ const server = http.createServer(async (req, res) => {
     try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
     if (!nlAssist) return json(res, 500, { error: 'nl assistant not ready' });
     return json(res, 200, await nlAssist.ask(body));
+  }
+
+  // ---- 第 5 周：语音链路 ----
+  // 音频入口：base64 音频 → 服务端 ASR → 复用第 4 周任务 → 可播报回复
+  if (p === '/api/voice/ask' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) { return json(res, 400, { error: 'bad json' }); }
+    return json(res, 200, await voiceAssist.ask(body));
+  }
+
+  // 浏览器近端识别结果入口（Web Speech 文本回传，同样留痕、同样受限工具）
+  if (p === '/api/voice/transcript' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, await voiceAssist.askText(body));
+  }
+
+  // TTS：文本 → 服务端合成音频（未配置时如实返回不可用）
+  if (p === '/api/voice/tts' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, await voiceAssist.ttsEndpoint(body));
+  }
+
+  // TTS 音频取回（内存缓存，最近 10 条）
+  if (p.startsWith('/api/voice/tts/') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/voice/tts/'.length).replace(/\.wav$/, ''));
+    const a = voiceAssist.getTtsAudio(id);
+    if (!a) return json(res, 404, { error: 'tts audio not found or expired' });
+    res.writeHead(200, { 'Content-Type': a.mime, 'Content-Length': a.buf.length, 'Cache-Control': 'no-store' });
+    return res.end(a.buf);
+  }
+
+  // 语音会话留痕（voice_id + 阶段时间戳，第 6 周时序测量复用）
+  if (p === '/api/voice/sessions' && req.method === 'GET') {
+    return json(res, 200, { ok: true, sessions: voiceAssist.recentSessions(20) });
   }
 
   // ---- 远程采集：创建一次请求并下发 ----

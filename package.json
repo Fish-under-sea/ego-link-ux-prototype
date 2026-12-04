@@ -8,6 +8,7 @@
     "ports": "node -e \"require('serialport').SerialPort.list().then(p=>console.log(p))\"",
     "test": "node test/acceptance-test.js",
     "test:help": "node test/help-test.js",
+    "test:voice": "node test/voice-test.js",
     "firmware:build": "cd firmware/s3eye_imu_idf && C:/Espressif/python_env/idf5.4_py3.11_env/Scripts/python.exe ../../scripts/idfwrap.py build",
     "firmware:flash": "cd firmware/s3eye_imu_idf && C:/Espressif/python_env/idf5.4_py3.11_env/Scripts/python.exe ../../scripts/idfwrap.py flash -p COM4",
     "firmware:monitor": "cd firmware/s3eye_imu_idf && C:/Espressif/python_env/idf5.4_py3.11_env/Scripts/python.exe ../../scripts/idfwrap.py monitor -p COM4",

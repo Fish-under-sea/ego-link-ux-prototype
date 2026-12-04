@@ -455,3 +455,10 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .nl-row { display: flex; gap: 8px; margin: 12px 0; }
 .nl-row input { flex: 1; padding: 9px 12px; border: 1px solid #cfd4dc; border-radius: 8px; font-size: 14px; }
 .nl-out { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 13px; background: #f6f7f9; border: 1px solid #e3e6ea; border-radius: 8px; padding: 12px; min-height: 140px; }
+
+/* ---------- 第 5 周：语音助手 ---------- */
+.voice-stages { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+.vstage { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line, #333); font-size: 12px; opacity: .55; }
+.vstage.on { opacity: 1; border-color: #4f8cff; color: #4f8cff; font-weight: 600; }
+.vstage.err { opacity: 1; border-color: #e5534b; color: #e5534b; }
+#btnTalk.rec { background: #e5534b; color: #fff; }

@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -1512,3 +1512,130 @@ connect();
   input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') send(); });
 })();
 
+
+/* ---------- 第 5 周：语音助手页（按键说话 → 识别 → 任务 → 播报） ---------- */
+(function initVoice() {
+  const btn = document.getElementById('btnTalk');
+  const stopBtn = document.getElementById('btnSpeakStop');
+  const out = document.getElementById('voiceOut');
+  const loc = document.getElementById('voiceLoc');
+  const stages = document.getElementById('voiceStages');
+  if (!btn || !out) return;
+  const NLJ = String.fromCharCode(10);
+
+  function setStage(name, err) {
+    for (const el of stages.querySelectorAll('.vstage')) {
+      el.classList.toggle('on', el.dataset.s === name && !err);
+      el.classList.toggle('err', el.dataset.s === name && !!err);
+    }
+  }
+
+  // 能力清单：识别/合成运行在哪一端，如实展示
+  fetch('/api/voice/capabilities').then((r) => r.json()).then((c) => {
+    if (loc) loc.textContent = '识别=' + (c.asr.server ? '服务端授权服务' : '浏览器近端（Web Speech）') +
+      '，播报=' + (c.tts.server ? '服务端授权服务' : '浏览器近端合成');
+  }).catch(() => { if (loc) loc.textContent = '未知'; });
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let rec = null, listening = false, finalText = '';
+
+  function speak(d) {
+    // 优先服务端音频；否则浏览器近端合成（位置如实标注）
+    setStage('speaking');
+    stopBtn.disabled = false;
+    const done = () => { stopBtn.disabled = true; setStage(null); };
+    if (d.tts && d.tts.url) {
+      const a = new Audio(d.tts.url);
+      a.onended = done; a.onerror = done;
+      a.play().catch(done);
+      stopBtn.onclick = () => { a.pause(); done(); };
+    } else if (window.speechSynthesis) {
+      const u = new SpeechSynthesisUtterance(d.reply || '');
+      u.lang = 'zh-CN';
+      u.onend = done; u.onerror = done;
+      speechSynthesis.speak(u);
+      stopBtn.onclick = () => { speechSynthesis.cancel(); done(); };
+    } else { done(); }
+  }
+
+  function renderVoice(d) {
+    const L = [];
+    L.push('阶段=' + d.stage + (d.voice_id ? '  voice_id=' + d.voice_id : ''));
+    if (d.transcript) L.push('识别文本：' + d.transcript);
+    L.push('');
+    L.push(d.reply || '(无回复)');
+    if (d.task && d.task.evidence) {
+      const e = d.task.evidence;
+      L.push('');
+      L.push('证据：' + JSON.stringify(e.value || e.observation || { stage: e.stage || null, request_id: e.request_id || null }));
+      if (e.observed_at) L.push('采集时间：' + e.observed_at);
+      if (e.stale) L.push('状态：未更新（保留原采集时间）');
+    }
+    if (d.tts) L.push('播报位置：' + (d.tts.location || '?') + (d.tts.available ? '' : '（不可用：' + (d.tts.error || d.tts.note || '') + '）'));
+    out.textContent = L.join(NLJ);
+  }
+
+  async function submitTranscript(text) {
+    setStage('executing');
+    try {
+      const r = await fetch('/api/voice/transcript', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript: text, source: 'browser-mic' }),
+      });
+      const d = await r.json();
+      renderVoice(d);
+      if (d.stage === 'done') speak(d); else setStage(null);
+    } catch (err) {
+      out.textContent = '请求失败：' + err + '（文字入口仍可用）';
+      setStage('executing', true);
+    }
+  }
+
+  if (!SR) {
+    btn.disabled = true;
+    btn.title = '当前浏览器不支持 Web Speech 识别，请使用「语言助手」页的文字输入';
+    out.textContent = '当前浏览器不支持近端语音识别。请使用「语言助手」页文字输入；或配置服务端授权识别服务后走 /api/voice/ask。';
+    return;
+  }
+
+  function start() {
+    if (listening) return;
+    finalText = '';
+    rec = new SR();
+    rec.lang = 'zh-CN';
+    rec.interimResults = true;
+    rec.continuous = false;
+    listening = true;
+    btn.classList.add('rec');
+    setStage('recording');
+    out.textContent = '正在录音…松开按钮结束。';
+    rec.onresult = (ev) => {
+      let interim = '';
+      for (const r of ev.results) { if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript; }
+      out.textContent = '识别中：' + (finalText || interim);
+      setStage('recognizing');
+    };
+    rec.onerror = (ev) => {
+      listening = false; btn.classList.remove('rec');
+      const why = ev.error === 'no-speech' ? '没有听到语音（无声）' : ('识别失败：' + ev.error);
+      out.textContent = why + '。请重试，或改用文字输入。';
+      setStage('recognizing', true);
+    };
+    rec.onend = () => {
+      listening = false; btn.classList.remove('rec');
+      if (finalText.trim()) submitTranscript(finalText.trim());
+      else if (!out.textContent.startsWith('识别失败') && !out.textContent.startsWith('没有听到')) {
+        out.textContent = '没有听清有效语句。请再说一次，或改用文字输入。';
+        setStage('recognizing', true);
+      }
+    };
+    try { rec.start(); } catch (_) { listening = false; btn.classList.remove('rec'); }
+  }
+  function stop() { if (listening && rec) { try { rec.stop(); } catch (_) {} } }
+
+  btn.addEventListener('mousedown', start);
+  btn.addEventListener('mouseup', stop);
+  btn.addEventListener('mouseleave', stop);
+  btn.addEventListener('touchstart', (e) => { e.preventDefault(); start(); });
+  btn.addEventListener('touchend', (e) => { e.preventDefault(); stop(); });
+})();

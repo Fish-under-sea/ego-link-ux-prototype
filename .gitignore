@@ -74,3 +74,4 @@ test/.test-data/*
 
 test/.nl-test-config.json
 test/.nl-test-fb-config.json
+test/.voice-test-config.json

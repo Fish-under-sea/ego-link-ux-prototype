@@ -46,6 +46,7 @@
     <a href="#cam"     class="pagetab" data-page="cam">摄像头</a>
     <a href="#records" class="pagetab" data-page="records">记录与设备</a>
     <a href="#nl"      class="pagetab" data-page="nl">语言助手</a>
+    <a href="#voice"   class="pagetab" data-page="voice">语音助手</a>
   </nav>
 
   <main class="pages">
@@ -318,6 +319,30 @@
         <pre id="nlOut" class="nl-out">等待输入…</pre>
       </div>
     </section>
+
+    <!-- ==================== ⑤ 语音助手（第 5 周功能） ==================== -->
+    <section class="page" data-page="voice">
+      <div class="card">
+        <h2>语音助手（第 5 周）</h2>
+        <p class="muted">按住说话 → 识别 → 复用第 4 周受限任务（查询 / 采集）→ 语音播报。
+        四个阶段（录音 / 识别 / 执行 / 播放）全程可见；无声、识别失败、超时都有明确反馈，文字入口始终可用。
+        <b>运行位置：</b><span id="voiceLoc">检测中…</span></p>
+        <div class="nl-row">
+          <button id="btnTalk" type="button">🎤 按住说话（松开结束）</button>
+          <button id="btnSpeakStop" type="button" disabled>停止播报</button>
+        </div>
+        <div id="voiceStages" class="voice-stages">
+          <span class="vstage" data-s="recording">① 录音</span>
+          <span class="vstage" data-s="recognizing">② 识别</span>
+          <span class="vstage" data-s="executing">③ 任务执行</span>
+          <span class="vstage" data-s="speaking">④ 播报</span>
+        </div>
+        <pre id="voiceOut" class="nl-out">按住按钮说一句话，例如「查看上次数据」或「重新采集一次」。</pre>
+        <p class="hint">板载麦克风录音上传为预留通道（待端侧课音频接口验证后补验）；当前语音输入运行在<b>浏览器近端</b>，
+        使用 Web Speech 识别与合成（不支持的浏览器请改用上方文字输入）。识别服务如配置了授权服务端（EYE_ASR_*），
+        也可经 <code>/api/voice/ask</code> 上传音频，密钥只留服务端。</p>
+      </div>
+    </section>
     <section class="page" data-page="records">
       <div class="grid">
 
@@ -390,6 +415,6 @@
 
   <footer class="foot">所有数值均由 ESP32 真实上报；停采保留旧值并提示「未更新」，拔线 / 释放串口立即清空。</footer>
 </div>
-<script src="/app.js?v=20"></script>
+<script src="/app.js?v=21"></script>
 </body>
 </html>
