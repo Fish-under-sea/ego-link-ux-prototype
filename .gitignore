@@ -86,3 +86,4 @@ test/.capability-test-config.json
 test/.offline-test-config.json
 test/.dedup-test-config.json
 data/snapshots/
+test/.ux-test-config.json

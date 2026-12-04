@@ -480,3 +480,7 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .st-none .src-state { opacity: .6; }
 .src-kv { margin: 2px 0; word-break: break-all; }
 .src-note { margin-top: 6px; opacity: .8; }
+
+/* ---------- 第 16 周：测试与指标 ---------- */
+.mini-input { background: transparent; border: 1px solid var(--line, #333); border-radius: 6px; padding: 4px 8px; color: inherit; font-size: 12px; width: 120px; }
+.mini-input.wide { width: 260px; }

@@ -24,7 +24,8 @@ module.exports = function createOutbox(deps) {
   const ITEM_KEEP = 100;
   let retryTimer = null;
 
-  const maxItems = () => config.outboxMax || 200;
+  // 注意：0 是合法上限（用于验证「队列满」），不能写成 `|| 200`
+  const maxItems = () => (typeof config.outboxMax === 'number' ? config.outboxMax : 200);
   const retryMs = () => config.outboxRetryMs || 2000;
 
   function counts() {

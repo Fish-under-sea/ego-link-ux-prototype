@@ -52,6 +52,7 @@
     <a href="#sources" class="pagetab" data-page="sources">多源状态</a>
     <a href="#caps"    class="pagetab" data-page="caps">能力与位置</a>
     <a href="#outbox"  class="pagetab" data-page="outbox">离线与补传</a>
+    <a href="#metrics" class="pagetab" data-page="metrics">测试与指标</a>
   </nav>
 
   <main class="pages">
@@ -470,6 +471,59 @@
         <div id="outboxList" class="snap-list"><div class="empty">队列为空。</div></div>
         <p class="hint">链路状态为课堂可控注入（标注模拟）；真实板端缓存/断网由端侧课协同，在实物上补验。
         控制命令有效期与取消优先级见第 15 周。</p>
+      </div>
+    </section>
+    <!-- ==================== ⑪ 测试与指标（第 16 周功能） ==================== -->
+    <section class="page" data-page="metrics">
+      <div class="grid">
+        <section class="card">
+          <h2>体验指标（第 16 周）</h2>
+          <p class="muted">只从本机真实运行留痕计算：任务时序、请求表、提醒计数、发件箱、测试运行。
+          小样本仅用于形成性判断，<b>不代表统计代表性</b>。</p>
+          <pre id="metricsOut" class="nl-out">加载中…</pre>
+        </section>
+
+        <section class="card">
+          <h2>两轮对照</h2>
+          <p class="muted">第 9 周首轮与第 16 周第二轮使用同一 runner；对照只比较两轮实际记录，缺失/跳过如实标注。</p>
+          <div class="nl-row">
+            <label>第 1 轮 <input id="cmpR1" class="mini-input" type="number" value="1" min="1" max="9" /></label>
+            <label>第 2 轮 <input id="cmpR2" class="mini-input" type="number" value="2" min="1" max="9" /></label>
+            <button id="btnCompare" type="button">对照</button>
+          </div>
+          <pre id="cmpOut" class="nl-out">尚未对照。</pre>
+        </section>
+
+        <section class="card">
+          <h2>真人任务测试登记（T12）</h2>
+          <p class="muted">只有实际做过才登记：<b>缺字段直接拒绝，不补造参与者或成功率</b>；
+          使用匿名编号，不写真实姓名；无目标用户参与时群体必须填「同伴测试」。</p>
+          <div class="nl-row">
+            <input id="utCode" class="mini-input" placeholder="匿名编号 P01" />
+            <select id="utCohort" class="mini-select">
+              <option value="peer">同伴测试</option>
+              <option value="target">目标用户</option>
+              <option value="mixed">混合</option>
+            </select>
+            <select id="utResult" class="mini-select">
+              <option value="success">成功</option>
+              <option value="partial">部分完成</option>
+              <option value="failure">失败</option>
+            </select>
+          </div>
+          <div class="nl-row">
+            <input id="utTask" class="mini-input wide" placeholder="任务，如：查询并解释当前状态" />
+            <input id="utMs" class="mini-input" type="number" placeholder="用时 ms" />
+            <input id="utHelp" class="mini-input" type="number" placeholder="帮助次数" />
+          </div>
+          <div class="nl-row">
+            <label class="chk"><input type="checkbox" id="utUnderstood" /> 能解释关键状态</label>
+            <label class="chk"><input type="checkbox" id="utRecovered" /> 能从失败情境恢复</label>
+            <input id="utNote" class="mini-input wide" placeholder="观察原话摘要（不要写真实姓名/行踪）" />
+            <button id="btnUserTest" type="button">登记</button>
+          </div>
+          <pre id="utOut" class="nl-out">尚无记录。</pre>
+        </section>
       </div>
     </section>
     <section class="page" data-page="records">

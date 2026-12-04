@@ -1720,6 +1720,9 @@ const outbox = require('./outbox')({ config, appendRecord, sourceTracker, taskLo
 // 第 15 周：事件去重（device+event_id 窗口内只处理一次；重复计数留痕）
 const eventStore = require('./event_store')({ config, taskLog, broadcast });
 
+// 第 16 周：体验指标（任务完成率/响应时间/打扰抑制/恢复成功率/两轮对照/真人测试登记）
+// 依赖 promptManager / testRunner，故在其后初始化（见下方 uxMetrics 赋值）
+
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
 const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast, preferenceStore });
 
@@ -1736,11 +1739,16 @@ const visionAssist = require('./vision_assistant')({
 const testRunner = require('./test_runner')({
   config, state, REQUESTS, SNAPSHOTS, createCollectRequest, cancelCollectRequest,
   createSnapshotRequest, createReplaySnapshot, visionAssist, promptManager, readRecords, taskLog,
-  nlAssist,
+  nlAssist, outbox, eventStore, takeCommand,
   // 测试注入：与真实板端迟到观测同路径（onObservation），不新建私有通道
   injectLateObservation: (rid) => onObservation(rid, { acc_x_g: 0.5, acc_y_g: 0.5, acc_z_g: 0.5 }, Date.now(), (state.seq || 0) + 1, true),
   // 1×1 测试 JPEG（协议级测试图像，非真实场景）
   testJpegB64: '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwcJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDs0NDT/wAALCAABAAEBAREA/8QAFAABAQAAAAAAAAAAAAAAAAAAAAv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AmgAAAP/Z',
+});
+
+// 第 16 周：体验指标（依赖 promptManager / testRunner，故放在二者之后）
+const uxMetrics = require('./ux_metrics')({
+  config, taskLog, taskLogEntries, REQUESTS, promptManager, preferenceStore, testRunner, outbox,
 });
 
 const server = http.createServer(async (req, res) => {
@@ -2378,7 +2386,31 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/api/test-run' && req.method === 'GET') {
-    return json(res, 200, { ok: true, runs: testRunner.listRuns(), cases: testRunner.CASE_NAMES });
+    return json(res, 200, { ok: true, runs: testRunner.listRuns(), cases: testRunner.CASE_NAMES, metrics: uxMetrics.snapshot() });
+  }
+
+  // ---- 第 16 周：体验指标 / 两轮对照 / 真人任务测试登记 ----
+  if (p === '/api/metrics' && req.method === 'GET') {
+    return json(res, 200, uxMetrics.snapshot());
+  }
+
+  if (p === '/api/tests/compare' && req.method === 'GET') {
+    const r1 = Number(url.searchParams.get('r1')) || 1;
+    const r2 = Number(url.searchParams.get('r2')) || 2;
+    const out = uxMetrics.compare(r1, r2);
+    return json(res, out.ok ? 200 : 404, out);
+  }
+
+  if (p === '/api/user-tests' && req.method === 'GET') {
+    return json(res, 200, uxMetrics.listUserTests());
+  }
+
+  // 真人任务测试登记（T12）：必填字段缺一即拒绝，不补造参与者或成功率
+  if (p === '/api/user-tests' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = uxMetrics.addUserTest(body);
+    return json(res, out.ok ? 200 : 400, out);
   }
 
   // ---- 波特率探测 ----

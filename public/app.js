@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources', 'caps', 'outbox'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources', 'caps', 'outbox', 'metrics'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -2090,4 +2090,97 @@ connect();
   });
   refresh();
   setInterval(refresh, 2500);
+})();
+
+/* ---------- 第 16 周：测试与指标页 ---------- */
+(function initMetrics() {
+  const out = document.getElementById('metricsOut');
+  if (!out) return;
+  const NLJ = String.fromCharCode(10);
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/metrics')).json();
+      const L = [];
+      L.push('生成时间：' + new Date(d.generated_at).toISOString());
+      L.push('');
+      L.push('【任务】请求 ' + d.task.total_requests + ' 条，终态 ' + d.task.terminal +
+        '（完成 ' + d.task.completed + ' / 超时 ' + d.task.timeout + ' / 过期 ' + d.task.expired +
+        ' / 取消 ' + d.task.cancelled + ' / 失败 ' + d.task.failed + '）');
+      L.push('任务完成率：' + (d.task.completion_rate_pct == null ? '—（无终态样本）' : d.task.completion_rate_pct + '%') +
+        '   口径：' + d.task.completion_denominator);
+      L.push('首次反馈 p50/p90：' + fmtMs(d.task.first_feedback_ms) + '   口径：' + d.task.first_feedback_definition);
+      L.push('端到端完成 p50/p90：' + fmtMs(d.task.end_to_end_ms) + '   口径：' + d.task.end_to_end_definition);
+      L.push('');
+      L.push('【提醒】创建 ' + d.prompts.prompts_created + ' 次，抑制 ' + d.prompts.prompts_suppressed + ' 次，抑制比 ' +
+        (d.prompts.suppression_ratio_pct == null ? '—' : d.prompts.suppression_ratio_pct + '%') +
+        '；已回应 ' + d.prompts.responded + '，忽略 ' + d.prompts.ignored);
+      L.push('【恢复】' + (d.recovery.available ? ('最近一轮 ' + d.recovery.recovery_success_pct + '%（' + d.recovery.cases.length + ' 个恢复类用例）') : d.recovery.note));
+      if (d.outbox) L.push('【发件箱】待发送 ' + d.outbox.pending + ' / 已接收 ' + d.outbox.received + ' / 失败 ' + d.outbox.failed + ' / 队列满拒绝 ' + d.outbox.overflow);
+      L.push('');
+      L.push('说明：' + d.notes.join(' '));
+      out.textContent = L.join(NLJ);
+    } catch (err) { out.textContent = '加载失败：' + err; }
+  }
+  function fmtMs(m) {
+    if (!m || !m.n) return '—（无样本）';
+    return m.p50 + 'ms / ' + m.p90 + 'ms（n=' + m.n + '）';
+  }
+
+  const btn = document.getElementById('btnCompare');
+  const cmpOut = document.getElementById('cmpOut');
+  if (btn) btn.addEventListener('click', async () => {
+    const r1 = document.getElementById('cmpR1').value || 1;
+    const r2 = document.getElementById('cmpR2').value || 2;
+    try {
+      const d = await (await fetch('/api/tests/compare?r1=' + r1 + '&r2=' + r2)).json();
+      if (!d.ok) { cmpOut.textContent = '对照不可用：' + (d.error || ''); return; }
+      const L = ['第 ' + r1 + ' 轮 ' + d.round1.run_id + '（' + d.round1.summary.passed + '/' + d.round1.summary.total + '） vs 第 ' + r2 + ' 轮 ' + d.round2.run_id + '（' + d.round2.summary.passed + '/' + d.round2.summary.total + '）', ''];
+      for (const r of d.rows) {
+        L.push(r.case + '：第1轮=' + (r.round1 ? (r.round1.pass ? '✓' : (r.round1.skip ? '○' : '✗')) : '无') +
+          '  第2轮=' + (r.round2 ? (r.round2.pass ? '✓' : (r.round2.skip ? '○' : '✗')) : '无') + '  → ' + r.changed);
+      }
+      L.push(''); L.push(d.note);
+      cmpOut.textContent = L.join(NLJ);
+    } catch (err) { cmpOut.textContent = '请求失败：' + err; }
+  });
+
+  const utBtn = document.getElementById('btnUserTest');
+  const utOut = document.getElementById('utOut');
+  async function refreshUserTests() {
+    if (!utOut) return;
+    try {
+      const d = await (await fetch('/api/user-tests')).json();
+      const L = ['记录 ' + d.count + ' 条；' + d.summary.sample_note];
+      if (d.count) L.push('成功 ' + d.summary.success + ' / 部分 ' + d.summary.partial + ' / 失败 ' + d.summary.failure + '，成功率 ' + d.summary.success_rate_pct + '%');
+      for (const r of (d.records || []).slice(0, 10)) {
+        L.push('· ' + r.participant_code + '（' + r.cohort + '）' + r.task + ' → ' + r.result +
+          (r.duration_ms != null ? ' · ' + r.duration_ms + 'ms' : '') + (r.note ? ' · ' + r.note : ''));
+      }
+      utOut.textContent = L.join(NLJ);
+    } catch (_) {}
+  }
+  if (utBtn) utBtn.addEventListener('click', async () => {
+    const body = {
+      participant_code: (document.getElementById('utCode').value || '').trim(),
+      cohort: document.getElementById('utCohort').value,
+      task: (document.getElementById('utTask').value || '').trim(),
+      result: document.getElementById('utResult').value,
+      duration_ms: Number(document.getElementById('utMs').value) || null,
+      help_count: Number(document.getElementById('utHelp').value) || 0,
+      understood: document.getElementById('utUnderstood').checked,
+      recovered: document.getElementById('utRecovered').checked,
+      note: (document.getElementById('utNote').value || '').trim(),
+      version: 'course-w16',
+    };
+    try {
+      const d = await (await fetch('/api/user-tests', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+      if (!d.ok) { utOut.textContent = '登记失败：' + (d.error || ''); return; }
+      refreshUserTests();
+    } catch (err) { utOut.textContent = '请求失败：' + err; }
+  });
+
+  refresh();
+  refreshUserTests();
+  setInterval(refresh, 5000);
 })();

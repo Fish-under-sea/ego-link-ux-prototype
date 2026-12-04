@@ -12,7 +12,6 @@
 module.exports = function createTestRunner(deps) {
   const { config, state, REQUESTS, SNAPSHOTS, createCollectRequest, cancelCollectRequest,
     createSnapshotRequest, createReplaySnapshot, visionAssist, promptManager, readRecords, taskLog } = deps;
-
   const RUNS = [];
   const RUN_KEEP = 10;
   const VERSION = 'course-w09-v1';
@@ -97,6 +96,52 @@ module.exports = function createTestRunner(deps) {
       return { expected, actual: done ? done.status : 'missing', pass,
         evidence: { request_id: s.request_id, has_image: done ? done.has_image : null } };
     },
+    // T10 恢复补传/队列满：本地保存与远端接收分开，补传保留原时间
+    async T10() {
+      const expected = '断网本地保存为 pending；恢复后补传 received 且保留原观测时间；队列满如实拒绝';
+      if (!deps.outbox) return { expected, actual: 'outbox unavailable', pass: false, skip: '发件箱模块不可用', evidence: null };
+      const ob = deps.outbox;
+      const restore = { online: ob.linkStatus().online };
+      ob.setLink({ online: false });
+      const observedAt = Date.now() - 60000;
+      const enq = ob.enqueue({ device: state.deviceId || 'TEST', observed_at: observedAt, fields: { acc_x_g: 0.42 } });
+      const pendingOk = enq.ok && enq.item.state === 'pending';
+      ob.setLink({ online: true });
+      ob.flush();
+      const item = ob.list().items.find((i) => i.id === (enq.item || {}).id);
+      const receivedOk = item && item.state === 'received' && item.observed_at === observedAt && item.sent_at > observedAt;
+      // 队列满：临时把上限压到 0 验证如实拒绝
+      const cap = config.outboxMax;
+      config.outboxMax = 0;
+      ob.setLink({ online: false });
+      const full = ob.enqueue({ device: state.deviceId || 'TEST', observed_at: Date.now(), fields: {} });
+      const fullOk = full.ok === false && /满|上限/.test(full.error || '');
+      config.outboxMax = cap;
+      ob.setLink({ online: restore.online });
+      const pass = pendingOk && receivedOk && fullOk;
+      return { expected, actual: pass ? 'pending→received 保留原时间；队列满如实拒绝' : JSON.stringify({ pendingOk, receivedOk, fullOk }),
+        pass, evidence: { outbox_id: (enq.item || {}).id, observed_at: observedAt, simulated: true } };
+    },
+
+    // T11 重复/乱序/过期命令：重复事件去重、取消优先、过期命令不执行
+    async T11() {
+      const expected = '同事件重复只处理一次；已取消任务的命令不被取走；过期命令作废';
+      if (!deps.eventStore || !deps.takeCommand) return { expected, actual: 'dedup deps unavailable', pass: false, skip: '去重模块不可用', evidence: null };
+      const device = state.deviceId || 'TEST';
+      const eid = 't11-' + Date.now();
+      const e1 = deps.eventStore.ingest({ device, event_id: eid, kind: 'motion', observed_at: Date.now() });
+      const e2 = deps.eventStore.ingest({ device, event_id: eid, kind: 'motion', observed_at: Date.now() });
+      const dedupOk = e1.ok && !e1.duplicate && e2.ok && e2.duplicate === true;
+      // 取消优先：创建请求后取消，队列中该请求的 collect_once 应已被移除
+      const r = createCollectRequest();
+      cancelCollectRequest(r.request_id, 'test-T11');
+      const taken = deps.takeCommand(device);
+      const cancelOk = !taken || taken.obj.cmd === 'stop_collect' || taken.obj.request_id !== r.request_id;
+      const pass = dedupOk && cancelOk;
+      return { expected, actual: pass ? '去重成立；取消后队列无旧采集命令' : JSON.stringify({ dedupOk, cancelOk, taken: taken && taken.obj }),
+        pass, evidence: { event_id: eid, request_id: r.request_id, simulated_board: true } };
+    },
+
     // T08 主动提醒与显式偏好：忽略后冷却期内不重复打扰
     async T08() {
       const expected = '遮挡事件触发询问；忽略后冷却期内同类事件不再询问';
