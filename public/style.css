@@ -462,3 +462,8 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .vstage.on { opacity: 1; border-color: #4f8cff; color: #4f8cff; font-weight: 600; }
 .vstage.err { opacity: 1; border-color: #e5534b; color: #e5534b; }
 #btnTalk.rec { background: #e5534b; color: #fff; }
+
+/* ---------- 第 7 周：环境快照 ---------- */
+.snap-view { margin: 10px 0; min-height: 60px; }
+.snap-list { display: flex; flex-direction: column; gap: 4px; font-size: 12px; margin-top: 8px; }
+.snap-item { padding: 4px 8px; border: 1px solid var(--line, #333); border-radius: 6px; }

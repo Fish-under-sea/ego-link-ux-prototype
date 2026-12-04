@@ -957,6 +957,217 @@ function jpegSize(buf) {
   return null;
 }
 
+/* ------------------------------------------------------------------ */
+/* 第 7 周：按需环境快照（请求关联 + 四态 + 最少保留）                  */
+/*                                                                     */
+/*   - 只在请求或教学事件触发后取图（snap_once 带 request_id），        */
+/*     不持续拍摄；无 request_id 的 shot 帧仍走第 3 周扩展的手动抓拍。  */
+/*   - 四态：capturing → completed / unusable / failed / timeout；      */
+/*     超时不以旧图冒充本次成功；迟到帧只留 late 标记不改写终态。       */
+/*   - 可用性预检为启发式（字节量/尺寸），明确标注 method=heuristic，   */
+/*     不冒充模型推理；遮挡识别模型在第 8 周接入。                      */
+/*   - 最少保留：内存最近 snapshotKeep 张 + 磁盘 snapshotRetentionMinutes */
+/*     过期清除；回放图像必须标注 source=replay 并保留原采集时间。      */
+/* ------------------------------------------------------------------ */
+const SNAPSHOTS = new Map();       // request_id -> snapshot
+let snapCounter = 0;
+const SNAP_DIR = path.join(DATA_DIR, 'snapshots');
+const snapshotTimeoutMs = () => config.snapshotTimeoutMs || 8000;
+
+function newSnapshotId() {
+  snapCounter = (snapCounter % 9999) + 1;
+  return `snap-${Date.now()}-${String(snapCounter).padStart(4, '0')}`;
+}
+
+function publicSnapshot(s) {
+  return {
+    request_id: s.request_id,
+    device_id: s.device_id,
+    status: s.status,               // capturing|completed|failed|timeout（unusable 由 usability 字段表达）
+    source: s.source || 'live',     // live | replay
+    created_at: s.created_at,
+    dispatched_at: s.dispatched_at || null,
+    board_ts: s.board_ts || null,
+    board_iso: s.board_iso || null,
+    recv_ts: s.recv_ts || null,
+    size: s.size || null,
+    bytes: s.bytes || 0,
+    seq: s.seq ?? null,
+    usability: s.usability || null,
+    error: s.error || null,
+    note: s.note || null,
+    late_frame: !!s.late_frame,
+    has_image: !!s.has_image,
+    image_url: s.has_image ? '/api/snapshot/' + s.request_id + '.jpg' : null,
+  };
+}
+
+function pushSnapshot(s) { broadcast({ type: 'snapshot', snapshot: publicSnapshot(s) }); }
+
+/** 启发式可用性预检：只依据字节量与尺寸，不是模型判断（如实标注） */
+function snapshotUsability(buf, size) {
+  const bytes = buf ? buf.length : 0;
+  const tooSmall = bytes < 1024;               // 极小 JPEG 常为纯色/极暗画面
+  return {
+    method: 'heuristic',
+    usable: !tooSmall,
+    reason: tooSmall ? '图像字节量极小，疑似纯色/极暗/遮挡画面（启发式预检，非模型判断）' : null,
+    bytes,
+  };
+}
+
+function enforceSnapshotRetention() {
+  const keep = config.snapshotKeep || 5;
+  const maxAgeMs = (config.snapshotRetentionMinutes || 60) * 60000;
+  const now = Date.now();
+  const items = [...SNAPSHOTS.values()].sort((a, b) => a.created_at - b.created_at);
+  // 数量上限：超出保留数的旧快照整条移除（列表与图像字节一起清，元数据在任务日志留痕）
+  while (items.length > keep) {
+    const old = items.shift();
+    try { fs.unlinkSync(path.join(SNAP_DIR, old.request_id + '.jpg')); } catch (_) {}
+    SNAPSHOTS.delete(old.request_id);
+    taskLog('snapshot_evicted', { request_id: old.request_id, reason: 'retention-keep' });
+  }
+  // 时间上限：过期快照只清图像字节，元数据留痕可查历史状态
+  for (const s of items) {
+    if (s.has_image && now - s.created_at > maxAgeMs) dropSnapshotImage(s);
+  }
+}
+
+function dropSnapshotImage(s) {
+  if (!s.has_image) return;
+  s.has_image = false;
+  s.bytes = 0;
+  s.note = (s.note ? s.note + ' ' : '') + '图像字节已按最少保留策略清除（元数据留痕）。';
+  try { fs.unlinkSync(path.join(SNAP_DIR, s.request_id + '.jpg')); } catch (_) {}
+  pushSnapshot(s);
+}
+
+function createSnapshotRequest() {
+  const s = {
+    request_id: newSnapshotId(),
+    device_id: state.deviceId || config.expectedDeviceId || null,
+    status: 'capturing',
+    source: 'live',
+    created_at: Date.now(),
+    has_image: false,
+  };
+  SNAPSHOTS.set(s.request_id, s);
+  const sent = sendCommand({ cmd: 'snap_once', request_id: s.request_id }, s.device_id);
+  if (sent) {
+    s.dispatched_at = Date.now();
+    s.channel = (port && port.isOpen) ? 'serial' : 'wifi';
+  } else {
+    s.note = '命令尚未送达设备（串口未打开、板端也未在轮询）。已入队等待；超时≠硬件故障。';
+  }
+  s.timer = setTimeout(() => onSnapshotTimeout(s.request_id), snapshotTimeoutMs());
+  taskLog('snapshot_created', { request_id: s.request_id, sent });
+  pushSnapshot(s);
+  enforceSnapshotRetention();
+  return s;
+}
+
+function onSnapshotTimeout(request_id) {
+  const s = SNAPSHOTS.get(request_id);
+  if (!s || s.status !== 'capturing') return;
+  s.timer = null;
+  s.status = 'timeout';
+  s.note = '未在限定时间内收到本次快照。超时≠硬件故障；上次成功图像不会被标为本次采集成功。';
+  taskLog('snapshot_timeout', { request_id });
+  pushSnapshot(s);
+}
+
+/** 板端 cam_error：采集失败（原因如实透传） */
+function onCamError(obj) {
+  const rid = obj.request_id;
+  const s = rid ? SNAPSHOTS.get(rid) : null;
+  if (!s) return;
+  if (s.status !== 'capturing') { s.late_frame = true; pushSnapshot(s); return; }
+  if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+  s.status = 'failed';
+  s.error = String(obj.reason || 'camera_error');
+  s.recv_ts = Date.now();
+  taskLog('snapshot_failed', { request_id: rid, error: s.error });
+  pushSnapshot(s);
+}
+
+/** 带 request_id 的 shot 帧：本次按需快照的实证 */
+function onSnapshotFrame(obj, buf, size) {
+  const rid = obj.request_id;
+  const s = SNAPSHOTS.get(rid);
+  if (!s) return;
+  if (s.status !== 'capturing') {
+    // 迟到帧：隔离，不改写终态（与第 6 周迟到观测同一语义）
+    s.late_frame = true;
+    taskLog('snapshot_late_frame', { request_id: rid, status: s.status });
+    pushSnapshot(s);
+    return;
+  }
+  if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+  s.board_ts = typeof obj.ts === 'number' ? obj.ts : null;
+  s.board_iso = obj.iso || null;
+  s.recv_ts = Date.now();
+  s.seq = typeof obj.seq === 'number' ? obj.seq : null;
+  s.size = size ? `${size.w}x${size.h}` : (obj.size || null);
+  s.bytes = buf.length;
+  s.has_image = true;
+  s.usability = snapshotUsability(buf, size);
+  // 采集成功即 completed；画面是否可用由 usability 字段单独表达（第 8 周模型判断前的启发式预检）
+  s.status = 'completed';
+  if (!s.usability.usable) s.note = s.usability.reason;
+  try {
+    if (!fs.existsSync(SNAP_DIR)) fs.mkdirSync(SNAP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(SNAP_DIR, s.request_id + '.jpg'), buf);
+  } catch (e) { s.error = '图像落盘失败：' + e.message; }
+  taskLog('snapshot_completed', { request_id: rid, status: s.status, bytes: s.bytes });
+  pushSnapshot(s);
+  enforceSnapshotRetention();
+}
+
+/** 回放图像上传：必须标注 source=replay，保留原采集时间，不冒充实时采集 */
+function createReplaySnapshot(body) {
+  let buf = null;
+  try { buf = Buffer.from(String(body.jpeg_b64 || ''), 'base64'); } catch (_) {}
+  if (!buf || !buf.length) return { ok: false, error: '缺少图像数据（jpeg_b64）' };
+  const size = jpegSize(buf);
+  const s = {
+    request_id: newSnapshotId(),
+    device_id: body.device_id || null,
+    status: 'completed',
+    source: 'replay',
+    created_at: Date.now(),
+    board_ts: body.captured_at ? Date.parse(body.captured_at) || null : null,
+    board_iso: body.captured_at || null,
+    recv_ts: Date.now(),
+    size: size ? `${size.w}x${size.h}` : null,
+    bytes: buf.length,
+    has_image: true,
+    usability: snapshotUsability(buf, size),
+    note: '回放图像（' + (body.note || '授权历史图像') + '）：非本次实时采集。',
+  };
+  SNAPSHOTS.set(s.request_id, s);
+  try {
+    if (!fs.existsSync(SNAP_DIR)) fs.mkdirSync(SNAP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(SNAP_DIR, s.request_id + '.jpg'), buf);
+  } catch (e) { s.error = '图像落盘失败：' + e.message; }
+  taskLog('snapshot_replay', { request_id: s.request_id });
+  pushSnapshot(s);
+  enforceSnapshotRetention();
+  return { ok: true, snapshot: publicSnapshot(s) };
+}
+
+function readSnapshotImage(request_id) {
+  const s = SNAPSHOTS.get(request_id);
+  if (s && s.has_image) {
+    try { return fs.readFileSync(path.join(SNAP_DIR, request_id + '.jpg')); } catch (_) {}
+  }
+  return null;
+}
+
+function recentSnapshots(n = 20) {
+  return [...SNAPSHOTS.values()].slice(-n).reverse().map(publicSnapshot);
+}
+
 function onCameraFrame(obj) {
   if (typeof obj.jpeg !== 'string' || !obj.jpeg.length) return;
   let buf;
@@ -977,6 +1188,10 @@ function onCameraFrame(obj) {
     cam.snapshotAt    = Date.now();
     cam.snapshotSize  = cam.size;
     cam.snapshotBytes = buf.length;
+    // 第 7 周：带 request_id 的 shot 帧是「按需快照」的实证，进快照请求表
+    if (typeof obj.request_id === 'string' && obj.request_id) {
+      onSnapshotFrame(obj, buf, sz);
+    }
   }
 
   // 推给所有正在观看的浏览器（直播流不含快照帧，避免抓拍瞬间画面尺寸突变）
@@ -1094,6 +1309,13 @@ function handleLine(line, source) {
         if (obj.type === 'frame') {
           stats.linesValid++;
           onCameraFrame(obj);
+          return;
+        }
+        // 第 7 周：板端采集失败事件（cam_error），路由到快照请求
+        if (obj.type === 'cam_error') {
+          stats.linesValid++;
+          pushRaw(trimmed, true);
+          onCamError(obj);
           return;
         }
         const n = {};
@@ -1843,6 +2065,43 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, help: publicHelp() });
     }
     return json(res, 400, { error: 'unknown action' });
+  }
+
+  // ---- 第 7 周：按需环境快照 ----
+  // 创建一次快照请求（snap_once 带 request_id；只在请求触发后取图）
+  if (p === '/api/snapshot' && req.method === 'POST') {
+    const s = createSnapshotRequest();
+    return json(res, 200, { ok: true, request: publicSnapshot(s) });
+  }
+
+  // 快照列表（元数据留痕；图像字节按最少保留策略清除）
+  if (p === '/api/snapshot' && req.method === 'GET') {
+    return json(res, 200, { ok: true, keep: config.snapshotKeep || 5, retentionMinutes: config.snapshotRetentionMinutes || 60, snapshots: recentSnapshots(20) });
+  }
+
+  // 回放图像上传（必须标注 source=replay，保留原采集时间）
+  if (p === '/api/snapshot/replay' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) { return json(res, 400, { error: 'bad json' }); }
+    const out = createReplaySnapshot(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 单张快照图像（须先于 /api/snapshot/<id> 匹配）
+  if (p.startsWith('/api/snapshot/') && p.endsWith('.jpg') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/snapshot/'.length, -4));
+    const buf = readSnapshotImage(id);
+    if (!buf) return json(res, 404, { error: '图像不存在或已按最少保留策略清除' });
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+    return res.end(buf);
+  }
+
+  // 单个快照请求状态
+  if (p.startsWith('/api/snapshot/') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/snapshot/'.length));
+    const s = SNAPSHOTS.get(id);
+    if (!s) return json(res, 404, { error: 'snapshot not found' });
+    return json(res, 200, { snapshot: publicSnapshot(s) });
   }
 
   // ---- 波特率探测 ----

@@ -47,6 +47,7 @@
     <a href="#records" class="pagetab" data-page="records">记录与设备</a>
     <a href="#nl"      class="pagetab" data-page="nl">语言助手</a>
     <a href="#voice"   class="pagetab" data-page="voice">语音助手</a>
+    <a href="#snap"    class="pagetab" data-page="snap">环境快照</a>
   </nav>
 
   <main class="pages">
@@ -351,6 +352,30 @@
         <p class="hint">板载麦克风录音上传为预留通道（待端侧课音频接口验证后补验）；当前语音输入运行在<b>浏览器近端</b>，
         使用 Web Speech 识别与合成（不支持的浏览器请改用上方文字输入）。识别服务如配置了授权服务端（EYE_ASR_*），
         也可经 <code>/api/voice/ask</code> 上传音频，密钥只留服务端。</p>
+      </div>
+    </section>
+    <!-- ==================== ⑥ 环境快照（第 7 周功能） ==================== -->
+    <section class="page" data-page="snap">
+      <div class="card">
+        <h2>按需环境快照（第 7 周）</h2>
+        <p class="muted">只在点击请求后取一张图（<code>snap_once</code> 带 request_id），不持续拍摄。
+        四态可见：<b>采集中 / 成功 / 失败 / 超时</b>；画面可用性预检为启发式（非模型），遮挡识别模型第 8 周接入。
+        图像按最少保留策略自动清除；回放图像明确标注 <code>replay</code> 并保留原采集时间。</p>
+        <div class="nl-row">
+          <button id="btnSnap" type="button">📷 拍一张环境快照</button>
+          <span id="snapStatus" class="tag">空闲</span>
+        </div>
+        <div id="snapView" class="snap-view">
+          <div class="empty">还没有快照。点击上方按钮请求一张。</div>
+        </div>
+        <pre id="snapMeta" class="nl-out">等待请求…</pre>
+        <div id="snapList" class="snap-list"></div>
+        <p class="hint">真板取图依赖板端固件支持 <code>snap_once</code>（当前固件支持 <code>cam_shot</code> 手动抓拍，
+        带 request_id 的按需触发待固件更新后实物补验）；无板时可用「回放」上传授权历史图像练习，来源如实标注。</p>
+        <div class="nl-row">
+          <input id="replayFile" type="file" accept="image/jpeg" />
+          <button id="btnReplay" type="button">上传回放图像（标注 replay）</button>
+        </div>
       </div>
     </section>
     <section class="page" data-page="records">

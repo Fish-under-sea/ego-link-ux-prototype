@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -1713,4 +1713,85 @@ connect();
     } catch (err) { out.textContent = '请求失败：' + err; }
     hideVoiceClarify(); setStage(null);
   });
+})();
+
+/* ---------- 第 7 周：环境快照页 ---------- */
+(function initSnap() {
+  const btn = document.getElementById('btnSnap');
+  const status = document.getElementById('snapStatus');
+  const view = document.getElementById('snapView');
+  const meta = document.getElementById('snapMeta');
+  const list = document.getElementById('snapList');
+  if (!btn || !view) return;
+  const NLJ = String.fromCharCode(10);
+  const STATUS_CN = { capturing: '采集中…', completed: '采集成功', failed: '采集失败', timeout: '超时（未收到本次图像）' };
+  let current = null;
+
+  function render(s) {
+    if (!s) return;
+    current = s.request_id;
+    status.textContent = STATUS_CN[s.status] || s.status;
+    if (s.has_image && s.image_url) {
+      view.innerHTML = '<img alt="环境快照" src="' + s.image_url + '?t=' + (s.recv_ts || 0) + '" style="max-width:100%;border-radius:8px" />';
+    } else if (s.status === 'capturing') {
+      view.innerHTML = '<div class="empty">正在等待板端回传本次快照…</div>';
+    } else {
+      view.innerHTML = '<div class="empty">' + (STATUS_CN[s.status] || s.status) + '：本次没有可用图像（不以旧图冒充）。</div>';
+    }
+    const L = [];
+    L.push('request_id=' + s.request_id + '  来源=' + (s.source || 'live'));
+    L.push('状态=' + s.status + (s.error ? '  原因=' + s.error : ''));
+    if (s.board_iso || s.board_ts) L.push('采集时间：' + (s.board_iso || new Date(s.board_ts).toISOString()));
+    if (s.recv_ts) L.push('服务端接收：' + new Date(s.recv_ts).toISOString());
+    if (s.size) L.push('尺寸：' + s.size + '  字节：' + s.bytes);
+    if (s.usability) L.push('可用性预检（' + s.usability.method + '，非模型）：' + (s.usability.usable ? '可用' : '疑似不可用 — ' + (s.usability.reason || '')));
+    if (s.late_frame) L.push('⚠ 收到迟到帧：已隔离留痕，不改写本次终态。');
+    if (s.note) L.push(s.note);
+    meta.textContent = L.join(NLJ);
+  }
+
+  async function refreshList() {
+    try {
+      const d = await (await fetch('/api/snapshot')).json();
+      list.innerHTML = (d.snapshots || []).map((s) =>
+        '<div class="snap-item">' + (s.has_image ? '<a href="' + s.image_url + '" target="_blank">' + s.request_id + '</a>' : s.request_id) +
+        ' · ' + (STATUS_CN[s.status] || s.status) + ' · ' + (s.source || 'live') + (s.board_iso ? ' · ' + s.board_iso : '') + '</div>'
+      ).join('') || '<div class="empty">暂无快照记录</div>';
+    } catch (_) {}
+  }
+
+  btn.addEventListener('click', async () => {
+    status.textContent = '提交中…';
+    try {
+      const d = await (await fetch('/api/snapshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+      render(d.request);
+      // 轮询本次请求直至终态（WS 也会推，双保险）
+      const rid = d.request.request_id;
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        const cur = (await (await fetch('/api/snapshot/' + rid)).json()).snapshot;
+        if (cur) { render(cur); if (cur.status !== 'capturing') break; }
+      }
+      refreshList();
+    } catch (err) { status.textContent = '请求失败：' + err; }
+  });
+
+  const replayBtn = document.getElementById('btnReplay');
+  const replayFile = document.getElementById('replayFile');
+  if (replayBtn) replayBtn.addEventListener('click', async () => {
+    const f = replayFile && replayFile.files && replayFile.files[0];
+    if (!f) { meta.textContent = '请先选择一张 JPEG 图像。'; return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const b64 = String(reader.result).split(',')[1] || '';
+      try {
+        const d = await (await fetch('/api/snapshot/replay', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jpeg_b64: b64, captured_at: new Date(f.lastModified).toISOString(), note: '课堂授权回放图像' }) })).json();
+        if (d.ok) { render(d.snapshot); refreshList(); } else meta.textContent = '回放上传失败：' + (d.error || '');
+      } catch (err) { meta.textContent = '请求失败：' + err; }
+    };
+    reader.readAsDataURL(f);
+  });
+
+  refreshList();
 })();
