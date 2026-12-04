@@ -1641,6 +1641,13 @@ onRequestFinalHook = nlAssist.onRequestFinal;
 // 第 5 周：语音链路（ASR/TTS 适配槽 + 会话留痕）；密钥只留服务端环境变量
 const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast });
 
+// 第 8 周：视觉推理（画面可用性/遮挡保底任务；分数语义与拒识、人工纠正）
+const visionAssist = require('./vision_assistant')({
+  config, broadcast, taskLog,
+  getSnapshot: (id) => SNAPSHOTS.get(id) || null,
+  readSnapshotImage,
+});
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
@@ -2102,6 +2109,37 @@ const server = http.createServer(async (req, res) => {
     const s = SNAPSHOTS.get(id);
     if (!s) return json(res, 404, { error: 'snapshot not found' });
     return json(res, 200, { snapshot: publicSnapshot(s) });
+  }
+
+  // ---- 第 8 周：视觉推理反馈 ----
+  // 对一张快照做模型推理（保底任务：画面可用性/遮挡；未配置模型时如实 unavailable）
+  if (p === '/api/vision/analyze' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = await visionAssist.analyze(body);
+    return json(res, out.ok ? 200 : 404, out);
+  }
+
+  // 人工纠正：原结果保留，纠正记录追加（高分误判样例对照）
+  if (p === '/api/vision/correct' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = visionAssist.correct(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 分析记录列表（可按输入快照过滤：输入—结果—反馈一一对应）
+  if (p === '/api/vision/analyses' && req.method === 'GET') {
+    const rid = url.searchParams.get('request_id');
+    return json(res, 200, { ok: true, configured: visionAssist.configured(), analyses: visionAssist.listAnalyses(rid) });
+  }
+
+  // 单条分析记录
+  if (p.startsWith('/api/vision/analysis/') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/vision/analysis/'.length));
+    const a = visionAssist.getAnalysis(id);
+    if (!a) return json(res, 404, { error: 'analysis not found' });
+    return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
   }
 
   // ---- 波特率探测 ----

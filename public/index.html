@@ -369,6 +369,15 @@
           <div class="empty">还没有快照。点击上方按钮请求一张。</div>
         </div>
         <pre id="snapMeta" class="nl-out">等待请求…</pre>
+        <div class="nl-row">
+          <button id="btnAnalyze" type="button" disabled>🔍 模型推理（画面可用性/遮挡）</button>
+        </div>
+        <pre id="visionOut" class="nl-out">采集成功后可点击推理。模型分数为未经校准的原始分数，不代表现实正确率。</pre>
+        <div id="visionCorrectRow" class="nl-row hidden">
+          <span class="muted">模型判断不对？人工纠正：</span>
+          <button id="btnCorrectUsable" type="button">实际画面可用</button>
+          <button id="btnCorrectOccluded" type="button">实际被遮挡</button>
+        </div>
         <div id="snapList" class="snap-list"></div>
         <p class="hint">真板取图依赖板端固件支持 <code>snap_once</code>（当前固件支持 <code>cam_shot</code> 手动抓拍，
         带 request_id 的按需触发待固件更新后实物补验）；无板时可用「回放」上传授权历史图像练习，来源如实标注。</p>

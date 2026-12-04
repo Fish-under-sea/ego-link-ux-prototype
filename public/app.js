@@ -1748,6 +1748,9 @@ connect();
     if (s.late_frame) L.push('⚠ 收到迟到帧：已隔离留痕，不改写本次终态。');
     if (s.note) L.push(s.note);
     meta.textContent = L.join(NLJ);
+    // 第 8 周：采集成功后可做模型推理（未配置模型时如实提示）
+    const vbtn = document.getElementById('btnAnalyze');
+    if (vbtn) { vbtn.disabled = s.status !== 'completed' || !s.has_image; vbtn.dataset.rid = s.request_id; }
   }
 
   async function refreshList() {
@@ -1794,4 +1797,52 @@ connect();
   });
 
   refreshList();
+})();
+
+/* ---------- 第 8 周：视觉推理反馈（快照页内） ---------- */
+(function initVision() {
+  const btn = document.getElementById('btnAnalyze');
+  const out = document.getElementById('visionOut');
+  const row = document.getElementById('visionCorrectRow');
+  if (!btn || !out) return;
+  const NLJ = String.fromCharCode(10);
+  let lastAid = null;
+
+  function renderVision(d) {
+    const L = [];
+    if (!d.ok) { out.textContent = d.error || '推理失败'; return; }
+    const r = d.result || {};
+    lastAid = d.analysis_id || null;
+    L.push('analysis_id=' + d.analysis_id + '  运行位置=' + (r.location || '?'));
+    L.push('判定=' + r.verdict + (r.label ? '  标签=' + r.label : '') + (r.score != null ? '  原始分数=' + r.score + '（' + r.score_type + '，未经校准）' : ''));
+    if (r.model_version) L.push('模型版本=' + r.model_version);
+    L.push('');
+    L.push(d.reply || '');
+    out.textContent = L.join(NLJ);
+    if (row) row.classList.toggle('hidden', !(r.verdict === 'accepted' || r.verdict === 'rejected'));
+  }
+
+  btn.addEventListener('click', async () => {
+    const rid = btn.dataset.rid;
+    if (!rid) return;
+    out.textContent = '推理中…';
+    try {
+      const d = await (await fetch('/api/vision/analyze', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request_id: rid }) })).json();
+      renderVision(d);
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  });
+
+  async function correct(label) {
+    if (!lastAid) return;
+    try {
+      const d = await (await fetch('/api/vision/correct', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ analysis_id: lastAid, corrected_label: label, note: '用户人工纠正' }) })).json();
+      out.textContent = d.ok ? (d.analysis.reply + NLJ + '（原模型结果保留，用于失败样例对照）') : ('纠正失败：' + (d.error || ''));
+      if (row) row.classList.add('hidden');
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  }
+  const cu = document.getElementById('btnCorrectUsable');
+  const co = document.getElementById('btnCorrectOccluded');
+  if (cu) cu.addEventListener('click', () => correct('usable'));
+  if (co) co.addEventListener('click', () => correct('occluded'));
 })();
