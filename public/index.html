@@ -46,6 +46,13 @@
     <a href="#cam"     class="pagetab" data-page="cam">摄像头</a>
     <a href="#records" class="pagetab" data-page="records">记录与设备</a>
     <a href="#nl"      class="pagetab" data-page="nl">语言助手</a>
+    <a href="#voice"   class="pagetab" data-page="voice">语音助手</a>
+    <a href="#snap"    class="pagetab" data-page="snap">环境快照</a>
+    <a href="#prompts" class="pagetab" data-page="prompts">主动询问<span id="promptBadge" class="tab-badge hidden"></span></a>
+    <a href="#sources" class="pagetab" data-page="sources">多源状态</a>
+    <a href="#caps"    class="pagetab" data-page="caps">能力与位置</a>
+    <a href="#outbox"  class="pagetab" data-page="outbox">离线与补传</a>
+    <a href="#metrics" class="pagetab" data-page="metrics">测试与指标</a>
   </nav>
 
   <main class="pages">
@@ -315,7 +322,216 @@
           <input id="nlInput" type="text" placeholder="例如：查看上次数据 / 重新采集一次 / 告诉我 GPS 坐标" />
           <button id="nlSend" type="button">发送</button>
         </div>
+        <div id="nlClarifyRow" class="nl-row hidden">
+          <button id="nlChoice1" type="button">1) 查看上次数据</button>
+          <button id="nlChoice2" type="button">2) 重新采集一次</button>
+          <button id="nlStop" type="button">停止</button>
+        </div>
         <pre id="nlOut" class="nl-out">等待输入…</pre>
+      </div>
+    </section>
+
+    <!-- ==================== ⑤ 语音助手（第 5 周功能） ==================== -->
+    <section class="page" data-page="voice">
+      <div class="card">
+        <h2>语音助手（第 5 周）</h2>
+        <p class="muted">按住说话 → 识别 → 复用第 4 周受限任务（查询 / 采集）→ 语音播报。
+        四个阶段（录音 / 识别 / 执行 / 播放）全程可见；无声、识别失败、超时都有明确反馈，文字入口始终可用。
+        <b>运行位置：</b><span id="voiceLoc">检测中…</span></p>
+        <div class="nl-row">
+          <button id="btnTalk" type="button">🎤 按住说话（松开结束）</button>
+          <button id="btnSpeakStop" type="button" disabled>停止播报</button>
+        </div>
+        <div id="voiceClarifyRow" class="nl-row hidden">
+          <button id="voiceChoice1" type="button">1) 查看上次数据</button>
+          <button id="voiceChoice2" type="button">2) 重新采集一次</button>
+          <button id="voiceStop" type="button">停止任务</button>
+        </div>
+        <div id="voiceStages" class="voice-stages">
+          <span class="vstage" data-s="recording">① 录音</span>
+          <span class="vstage" data-s="recognizing">② 识别</span>
+          <span class="vstage" data-s="executing">③ 任务执行</span>
+          <span class="vstage" data-s="speaking">④ 播报</span>
+        </div>
+        <pre id="voiceOut" class="nl-out">按住按钮说一句话，例如「查看上次数据」或「重新采集一次」。</pre>
+        <p class="hint">板载麦克风录音上传为预留通道（待端侧课音频接口验证后补验）；当前语音输入运行在<b>浏览器近端</b>，
+        使用 Web Speech 识别与合成（不支持的浏览器请改用上方文字输入）。识别服务如配置了授权服务端（EYE_ASR_*），
+        也可经 <code>/api/voice/ask</code> 上传音频，密钥只留服务端。</p>
+      </div>
+    </section>
+    <!-- ==================== ⑥ 环境快照（第 7 周功能） ==================== -->
+    <section class="page" data-page="snap">
+      <div class="card">
+        <h2>按需环境快照（第 7 周）</h2>
+        <p class="muted">只在点击请求后取一张图（<code>snap_once</code> 带 request_id），不持续拍摄。
+        四态可见：<b>采集中 / 成功 / 失败 / 超时</b>；画面可用性预检为启发式（非模型），遮挡识别模型第 8 周接入。
+        图像按最少保留策略自动清除；回放图像明确标注 <code>replay</code> 并保留原采集时间。</p>
+        <div class="nl-row">
+          <button id="btnSnap" type="button">📷 拍一张环境快照</button>
+          <span id="snapStatus" class="tag">空闲</span>
+        </div>
+        <div id="snapView" class="snap-view">
+          <div class="empty">还没有快照。点击上方按钮请求一张。</div>
+        </div>
+        <pre id="snapMeta" class="nl-out">等待请求…</pre>
+        <div class="nl-row">
+          <button id="btnAnalyze" type="button" disabled>🔍 模型推理（画面可用性/遮挡）</button>
+        </div>
+        <pre id="visionOut" class="nl-out">采集成功后可点击推理。模型分数为未经校准的原始分数，不代表现实正确率。</pre>
+        <div id="visionCorrectRow" class="nl-row hidden">
+          <span class="muted">模型判断不对？人工纠正：</span>
+          <button id="btnCorrectUsable" type="button">实际画面可用</button>
+          <button id="btnCorrectOccluded" type="button">实际被遮挡</button>
+        </div>
+        <div id="snapList" class="snap-list"></div>
+        <p class="hint">真板取图依赖板端固件支持 <code>snap_once</code>（当前固件支持 <code>cam_shot</code> 手动抓拍，
+        带 request_id 的按需触发待固件更新后实物补验）；无板时可用「回放」上传授权历史图像练习，来源如实标注。</p>
+        <div class="nl-row">
+          <input id="replayFile" type="file" accept="image/jpeg" />
+          <button id="btnReplay" type="button">上传回放图像（标注 replay）</button>
+        </div>
+      </div>
+    </section>
+    <!-- ==================== ⑦ 主动询问（第 9 周功能） ==================== -->
+    <section class="page" data-page="prompts">
+      <div class="card">
+        <h2>主动询问（第 9 周）</h2>
+        <p class="muted">视觉判定遮挡（或人工纠正为遮挡）时，系统主动问一次「是否重拍」。
+        你可以<b>确认</b>（立即创建重拍请求）或<b>忽略</b>；冷却时间内同类事件不重复询问，拒绝后不反复打扰。
+        正常画面不打扰。询问不是命令：只有确认才会触发采集。</p>
+        <div id="promptList" class="snap-list"><div class="empty">暂无主动询问。</div></div>
+        <h3 style="margin-top:16px">提醒偏好（第 12 周）</h3>
+        <p class="muted">你的选择会被记住（显式偏好，非在线学习）：关闭后不再打扰；稍后到期自动恢复；
+        可恢复默认、回退到任意历史版本、清除本轮反馈。</p>
+        <div class="nl-row">
+          <button id="btnPrefOff" type="button">这次不用提醒</button>
+          <button id="btnPrefSnooze" type="button">稍后（1 分钟）</button>
+          <button id="btnPrefReset" type="button">恢复默认</button>
+          <select id="prefRollbackVer" class="mini-select"></select>
+          <button id="btnPrefRollback" type="button">回退到该版本</button>
+          <button id="btnPrefClear" type="button">清除反馈记录</button>
+        </div>
+        <pre id="prefOut" class="nl-out">加载中…</pre>
+        <h3 style="margin-top:16px">首轮完整任务测试（第 9 周）</h3>
+        <p class="muted">自动化协议级 T 用例（T01b/T03/T04/T05/T06/T08）；真人同伴测试（T12）另行组织，不补造数据。
+        第 16 周用同一 runner 跑第二轮对照。</p>
+        <div class="nl-row">
+          <button id="btnTestRun" type="button">运行首轮测试</button>
+        </div>
+        <pre id="testRunOut" class="nl-out">尚未运行。</pre>
+      </div>
+    </section>
+    <!-- ==================== ⑧ 多源状态（第 10 周功能） ==================== -->
+    <section class="page" data-page="sources">
+      <div class="card">
+        <h2>多源观测与当前状态（第 10 周）</h2>
+        <p class="muted">各传感源<b>异步独立</b>采集，按观测时间与有效性关联。
+        区分 <b>未尝试 / 成功 / 陈旧 / 无有效解(no_fix) / 失败</b>；陈旧保留最后值与原时间，不判故障；
+        no_fix 不等于模块故障；补传按原观测时间解释为历史，不冒充当前。缺失源不补造数据。</p>
+        <div id="sourcesGrid" class="sources-grid"><div class="empty">加载中…</div></div>
+        <h3 style="margin-top:16px">交互上下文（第 11 周）</h3>
+        <p class="muted">三层对照：<b>原始观测 → 派生状态 → 交互决策</b>。有限规则＋时间窗关联；
+        已知事实引用证据来源与更新时间，不确定处给出追问；模型推断与观测区分（basis），遮挡不解释为危险。</p>
+        <pre id="contextOut" class="nl-out">加载中…</pre>
+        <p class="hint">GNSS/网络事件经 <code>/api/source-event</code> 上报（板端固件或脱敏回放，来源标注 live/replay）；
+        IMU 走既有数据帧；视觉来自第 8 周分析。本板无 GNSS 模块——定位源用于时序教学（回放），如实标注。</p>
+      </div>
+    </section>
+    <!-- ==================== ⑨ 能力与运行位置（第 13 周功能） ==================== -->
+    <section class="page" data-page="caps">
+      <div class="card">
+        <h2>能力路由与运行位置（第 13 周）</h2>
+        <p class="muted">每项能力标注运行位置（<b>设备端 / 近端边缘 / 服务器</b>）与验证状态。
+        断外网后本地基础能力仍可用，联网增强如实标不可用；电脑推理只算近端边缘验证，不认定端侧部署完成。</p>
+        <div class="nl-row">
+          <button id="btnSimOffline" type="button">模拟断外网</button>
+          <button id="btnSimOnline" type="button">恢复联网</button>
+          <span id="capOfflineTag" class="tag">联网正常</span>
+        </div>
+        <div id="capsGrid" class="sources-grid"><div class="empty">加载中…</div></div>
+        <h3 style="margin-top:16px">目标端推理接入记录</h3>
+        <pre id="inferOut" class="nl-out">暂无记录。板端/近端经 /api/device-inference 上报；实物验收前 verified=false。</pre>
+      </div>
+    </section>
+    <!-- ==================== ⑩ 离线与补传（第 14 周功能） ==================== -->
+    <section class="page" data-page="outbox">
+      <div class="card">
+        <h2>离线告知与恢复补传（第 14 周）</h2>
+        <p class="muted">四态可见：<b>在线 / 待发送 / 已接收 / 失败</b>。离线时操作在本地记录（远端未收，绝不显示已收）；
+        恢复后自动补传，<b>保留原观测时间</b>并另记补传时间；补传是历史记录，不冒充实时。
+        队列满如实拒绝告警，不静默丢弃；失败受控重试（自动最多 3 次 + 手动）。</p>
+        <div class="nl-row">
+          <button id="btnLinkOff" type="button">模拟断网</button>
+          <button id="btnLinkOn" type="button">恢复联网</button>
+          <span id="linkTag" class="tag">在线</span>
+          <button id="btnOutboxAdd" type="button">本地保存一条观测</button>
+          <button id="btnOutboxClear" type="button">清空已处理条目</button>
+        </div>
+        <div id="outboxCounts" class="nl-row"></div>
+        <div id="outboxList" class="snap-list"><div class="empty">队列为空。</div></div>
+        <p class="hint">链路状态为课堂可控注入（标注模拟）；真实板端缓存/断网由端侧课协同，在实物上补验。
+        控制命令有效期与取消优先级见第 15 周。</p>
+      </div>
+    </section>
+    <!-- ==================== ⑪ 测试与指标（第 16 周功能） ==================== -->
+    <section class="page" data-page="metrics">
+      <div class="grid">
+        <section class="card">
+          <h2>体验指标（第 16 周）</h2>
+          <p class="muted">只从本机真实运行留痕计算：任务时序、请求表、提醒计数、发件箱、测试运行。
+          小样本仅用于形成性判断，<b>不代表统计代表性</b>。</p>
+          <pre id="metricsOut" class="nl-out">加载中…</pre>
+        </section>
+
+        <section class="card">
+          <h2>两轮对照</h2>
+          <p class="muted">第 9 周首轮与第 16 周第二轮使用同一 runner；对照只比较两轮实际记录，缺失/跳过如实标注。</p>
+          <div class="nl-row">
+            <label>第 1 轮 <input id="cmpR1" class="mini-input" type="number" value="1" min="1" max="9" /></label>
+            <label>第 2 轮 <input id="cmpR2" class="mini-input" type="number" value="2" min="1" max="9" /></label>
+            <button id="btnCompare" type="button">对照</button>
+          </div>
+          <pre id="cmpOut" class="nl-out">尚未对照。</pre>
+        </section>
+
+        <section class="card">
+          <h2>现场验收清单（第 18 周）</h2>
+          <p class="muted">一次请求汇总：运行状态、测试轮次、指标、已验证/待补验能力、迁移件与未完成项。
+          清单只陈述已有证据，未验证项单独列出。</p>
+          <div class="nl-row"><button id="btnAcceptance" type="button">生成验收清单</button></div>
+          <pre id="acceptanceOut" class="nl-out">尚未生成。</pre>
+        </section>
+
+        <section class="card">
+          <h2>真人任务测试登记（T12）</h2>
+          <p class="muted">只有实际做过才登记：<b>缺字段直接拒绝，不补造参与者或成功率</b>；
+          使用匿名编号，不写真实姓名；无目标用户参与时群体必须填「同伴测试」。</p>
+          <div class="nl-row">
+            <input id="utCode" class="mini-input" placeholder="匿名编号 P01" />
+            <select id="utCohort" class="mini-select">
+              <option value="peer">同伴测试</option>
+              <option value="target">目标用户</option>
+              <option value="mixed">混合</option>
+            </select>
+            <select id="utResult" class="mini-select">
+              <option value="success">成功</option>
+              <option value="partial">部分完成</option>
+              <option value="failure">失败</option>
+            </select>
+          </div>
+          <div class="nl-row">
+            <input id="utTask" class="mini-input wide" placeholder="任务，如：查询并解释当前状态" />
+            <input id="utMs" class="mini-input" type="number" placeholder="用时 ms" />
+            <input id="utHelp" class="mini-input" type="number" placeholder="帮助次数" />
+          </div>
+          <div class="nl-row">
+            <label class="chk"><input type="checkbox" id="utUnderstood" /> 能解释关键状态</label>
+            <label class="chk"><input type="checkbox" id="utRecovered" /> 能从失败情境恢复</label>
+            <input id="utNote" class="mini-input wide" placeholder="观察原话摘要（不要写真实姓名/行踪）" />
+            <button id="btnUserTest" type="button">登记</button>
+          </div>
+          <pre id="utOut" class="nl-out">尚无记录。</pre>
+        </section>
       </div>
     </section>
     <section class="page" data-page="records">
@@ -390,6 +606,6 @@
 
   <footer class="foot">所有数值均由 ESP32 真实上报；停采保留旧值并提示「未更新」，拔线 / 释放串口立即清空。</footer>
 </div>
-<script src="/app.js?v=20"></script>
+<script src="/app.js?v=22"></script>
 </body>
 </html>

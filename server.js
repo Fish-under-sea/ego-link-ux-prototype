@@ -317,17 +317,76 @@ function publicRequest(r) {
     observation: r.observation || null,
     error: r.error || null,
     note: r.note || null,
+    // 第 6 周：取消与迟到隔离
+    cancelled_at: r.cancelled_at || null,
+    cancel_reason: r.cancel_reason || null,
+    late_observation: !!r.late_observation,
+    late_observation_at: r.late_observation_at || null,
   };
 }
 
 function pushRequest(r) { broadcast({ type: 'collect', request: publicRequest(r) }); }
 
 function trimRequests() {
-  while (REQUESTS.size > REQUEST_KEEP) REQUESTS.delete(REQUESTS.keys().next().value);
+  // 终态请求多保留一会儿：迟到观测可能在取消/超时后数秒才到，
+  // 需要原请求对象仍在内存里才能打上 late 标记（第 6 周隔离语义）。
+  while (REQUESTS.size > REQUEST_KEEP) {
+    const oldestKey = REQUESTS.keys().next().value;
+    const oldest = REQUESTS.get(oldestKey);
+    const terminal = ['completed', 'timeout', 'failed', 'cancelled'].includes(oldest.status);
+    const young = Date.now() - oldest.created_at < 60000;
+    if (terminal && young && REQUESTS.size <= REQUEST_KEEP + 30) break;
+    REQUESTS.delete(oldestKey);
+  }
 }
 
 function recentRequests(n = 20) {
   return [...REQUESTS.values()].slice(-n).reverse().map(publicRequest);
+}
+
+/* ------------------------------------------------------------------ */
+/* 第 6 周：任务时序日志 + 取消 / 迟到结果隔离                          */
+/*                                                                     */
+/*   - 所有关键事件带 request_id / session_id 关联，同一服务端时钟；    */
+/*   - 取消：状态置 cancelled，尝试下发 stop_collect（板端固件待支持，  */
+/*     未支持时板端仍会执行，但服务端隔离其迟到结果，不复活任务）；      */
+/*   - 迟到观测：数据照常落盘为历史记录，但绝不改写已取消/超时请求。    */
+/* ------------------------------------------------------------------ */
+const TASK_LOG_MAX = 400;
+const taskLogEntries = [];
+let onRequestFinalHook = null;   // nl_assistant 注入：请求终态时对齐会话状态
+
+function taskLog(ev, detail) {
+  const e = Object.assign({ at: Date.now(), event: ev }, detail || {});
+  taskLogEntries.push(e);
+  if (taskLogEntries.length > TASK_LOG_MAX) taskLogEntries.shift();
+  broadcast({ type: 'task-log', entry: e });
+}
+
+/** 取消一个采集请求（用户停止）。返回是否真的处于可取消状态。 */
+function cancelCollectRequest(request_id, reason) {
+  const r = REQUESTS.get(request_id);
+  if (!r) return false;
+  if (['completed', 'timeout', 'failed', 'cancelled'].includes(r.status)) return false;
+  if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+  r.status = 'cancelled';
+  r.cancelled_at = Date.now();
+  r.cancel_reason = reason || 'user-stop';
+  r.note = '用户已停止本任务。设备若仍回传结果，将作为迟到观测隔离（数据留档，不改写本请求）。';
+  // 第 15 周：取消优先 —— 把队列里尚未取走的同一请求命令移除，
+  // 板端即使现在上线也取不到已取消的任务（过期/取消命令不再执行）。
+  for (let i = cmdQueue.length - 1; i >= 0; i--) {
+    if (cmdQueue[i].obj && cmdQueue[i].obj.request_id === request_id && cmdQueue[i].obj.cmd !== 'stop_collect') {
+      cmdQueue.splice(i, 1);
+    }
+  }
+  // 尽力通知板端停止（固件支持 stop_collect 时生效；不支持则靠服务端隔离）
+  const sent = sendCommand({ cmd: 'stop_collect', request_id }, r.device_id);
+  r.stop_cmd_sent = sent;
+  taskLog('cancelled', { request_id, reason: r.cancel_reason, stop_cmd_sent: sent });
+  pushRequest(r);
+  if (onRequestFinalHook) onRequestFinalHook(request_id, 'cancelled');
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -341,12 +400,13 @@ function recentRequests(n = 20) {
 /* 因此不会重复执行。板子拔掉 USB 后，闭环仍能完整跑通。                  */
 /* ------------------------------------------------------------------ */
 const CMD_QUEUE_MAX = 20;
-const CMD_TTL_MS = 15000;      // 超过 15s 没被取走就作废，避免陈旧命令突然执行
+const CMD_TTL_MS = 15000;      // 超过 15s 没被取走就作废，避免陈旧命令突然执行（第 15 周可配 cmdTtlMs）
+const cmdTtlMs = () => config.cmdTtlMs || CMD_TTL_MS;
 const cmdQueue = [];           // { id, obj, device, queued_at, ttl }
 let cmdSeq = 0;
 
 function queueCommand(obj, device) {
-  const item = { id: ++cmdSeq, obj, device: device || null, queued_at: Date.now(), ttl: CMD_TTL_MS };
+  const item = { id: ++cmdSeq, obj, device: device || null, queued_at: Date.now(), ttl: cmdTtlMs() };
   cmdQueue.push(item);
   while (cmdQueue.length > CMD_QUEUE_MAX) cmdQueue.shift();
   return item;
@@ -354,7 +414,43 @@ function queueCommand(obj, device) {
 
 function dropExpiredCommands() {
   const now = Date.now();
-  while (cmdQueue.length && now - cmdQueue[0].queued_at > cmdQueue[0].ttl) cmdQueue.shift();
+  while (cmdQueue.length && now - cmdQueue[0].queued_at > cmdQueue[0].ttl) {
+    const item = cmdQueue.shift();
+    // 第 15 周：过期控制任务作废且不执行；对应采集请求如实标 expired（不复活）
+    const rid = item.obj && item.obj.request_id;
+    if (rid && item.obj.cmd === 'collect_once') {
+      const r = REQUESTS.get(rid);
+      if (r && ['submitted', 'dispatched'].includes(r.status)) {
+        if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+        r.status = 'expired';
+        r.expired_at = now;
+        r.note = '命令在有效期内未被设备取走，已作废（不会在设备上线后突然执行）。过期≠硬件故障。';
+        taskLog('request_expired', { request_id: rid, ttl_ms: item.ttl });
+        pushRequest(r);
+        if (onRequestFinalHook) onRequestFinalHook(rid, 'expired');
+      }
+    }
+  }
+}
+
+/** 第 15 周：未送达请求的过期判定（即使设备从不轮询也要如实收尾） */
+function expireUndeliveredRequests() {
+  const now = Date.now();
+  for (const r of REQUESTS.values()) {
+    if (!['submitted', 'dispatched'].includes(r.status)) continue;
+    if (r.simulated) continue;
+    const age = now - (r.dispatched_at || r.created_at);
+    const neverDelivered = !r.acked_at && !r.observation;
+    if (neverDelivered && age > cmdTtlMs()) {
+      if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+      r.status = 'expired';
+      r.expired_at = now;
+      r.note = '命令在有效期内未被设备取走（' + Math.round(age / 1000) + 's），已作废。过期≠硬件故障，也不代表旧值有效。';
+      taskLog('request_expired', { request_id: r.request_id, ttl_ms: cmdTtlMs() });
+      pushRequest(r);
+      if (onRequestFinalHook) onRequestFinalHook(r.request_id, 'expired');
+    }
+  }
 }
 
 /* 板端来取命令：返回一条匹配本设备的命令，没有则 null */
@@ -409,6 +505,7 @@ function createCollectRequest() {
   };
   REQUESTS.set(r.request_id, r);
   trimRequests();
+  taskLog('created', { request_id: r.request_id, device_id: r.device_id });
   pushRequest(r);
 
   const sent = sendCommand({ cmd: 'collect_once', request_id: r.request_id }, r.device_id);
@@ -416,6 +513,7 @@ function createCollectRequest() {
     r.status = 'dispatched';
     r.dispatched_at = Date.now();
     r.channel = (port && port.isOpen) ? 'serial' : 'wifi';
+    taskLog('dispatched', { request_id: r.request_id, channel: r.channel });
     r.timer = setTimeout(() => onRequestTimeout(r.request_id), collectTimeoutMs());
   } else if (config.mockDevice) {
     // 模拟板端：明确标注 simulated，绝不冒充实物命令
@@ -462,12 +560,17 @@ function onDeviceAck(request_id, status, seq, simulated) {
   }
   const r = REQUESTS.get(request_id);
   if (!r) return;
-  if (r.status === 'completed' || r.status === 'timeout' || r.status === 'failed') return;
+  if (['completed', 'timeout', 'failed', 'cancelled'].includes(r.status)) {
+    // 迟到回执：只留痕，不复活终态请求
+    taskLog('late_ack', { request_id, status: r.status });
+    return;
+  }
   r.status = 'acked';
   r.acked_at = Date.now();
   r.ack_status = status || 'received';
   if (simulated) r.simulated = true;
   if (typeof seq === 'number') r.ack_seq = seq;
+  taskLog('acked', { request_id, seq: r.ack_seq ?? null });
   pushRequest(r);
 }
 
@@ -475,7 +578,15 @@ function onDeviceAck(request_id, status, seq, simulated) {
 function onObservation(request_id, fields, recvTs, seqOverride, simulated) {
   const r = REQUESTS.get(request_id);
   if (!r) return;
-  if (r.status === 'completed' || r.status === 'timeout') return;
+  if (['completed', 'timeout', 'cancelled', 'failed'].includes(r.status)) {
+    // 第 6 周：迟到结果隔离 —— 数据本身已在 handleLine 落盘为历史记录，
+    // 但绝不改写终态请求（取消/超时后不复活、不播报、不覆盖新任务）。
+    r.late_observation = true;
+    r.late_observation_at = recvTs;
+    taskLog('late_observation', { request_id, status: r.status, seq: typeof seqOverride === 'number' ? seqOverride : null });
+    pushRequest(r);
+    return;
+  }
   if (r.timer) { clearTimeout(r.timer); r.timer = null; }
 
   const seq = typeof seqOverride === 'number' ? seqOverride
@@ -491,18 +602,22 @@ function onObservation(request_id, fields, recvTs, seqOverride, simulated) {
   r.seq_observed = seq;
   r.observation = { recv_ts: recvTs, seq, fields, checks };
   if (simulated) r.simulated = true;
+  taskLog('completed', { request_id, seq, ms_since_created: recvTs - r.created_at });
   pushRequest(r);
+  if (onRequestFinalHook) onRequestFinalHook(request_id, 'completed');
 }
 
 /* 超时：不把旧值标成本次完成，也不判定硬件故障 */
 function onRequestTimeout(request_id) {
   const r = REQUESTS.get(request_id);
-  if (!r || r.status === 'completed') return;
+  if (!r || ['completed', 'cancelled'].includes(r.status)) return;
   r.timer = null;
   r.status = 'timeout';
   r.timeout_at = Date.now();
   r.note = '未在限定时间内收到本次新观测。超时≠硬件故障，也不代表旧值有效。';
+  taskLog('timeout', { request_id });
   pushRequest(r);
+  if (onRequestFinalHook) onRequestFinalHook(request_id, 'timeout');
 }
 
 /* ------------------------------------------------------------------ */
@@ -886,6 +1001,217 @@ function jpegSize(buf) {
   return null;
 }
 
+/* ------------------------------------------------------------------ */
+/* 第 7 周：按需环境快照（请求关联 + 四态 + 最少保留）                  */
+/*                                                                     */
+/*   - 只在请求或教学事件触发后取图（snap_once 带 request_id），        */
+/*     不持续拍摄；无 request_id 的 shot 帧仍走第 3 周扩展的手动抓拍。  */
+/*   - 四态：capturing → completed / unusable / failed / timeout；      */
+/*     超时不以旧图冒充本次成功；迟到帧只留 late 标记不改写终态。       */
+/*   - 可用性预检为启发式（字节量/尺寸），明确标注 method=heuristic，   */
+/*     不冒充模型推理；遮挡识别模型在第 8 周接入。                      */
+/*   - 最少保留：内存最近 snapshotKeep 张 + 磁盘 snapshotRetentionMinutes */
+/*     过期清除；回放图像必须标注 source=replay 并保留原采集时间。      */
+/* ------------------------------------------------------------------ */
+const SNAPSHOTS = new Map();       // request_id -> snapshot
+let snapCounter = 0;
+const SNAP_DIR = path.join(DATA_DIR, 'snapshots');
+const snapshotTimeoutMs = () => config.snapshotTimeoutMs || 8000;
+
+function newSnapshotId() {
+  snapCounter = (snapCounter % 9999) + 1;
+  return `snap-${Date.now()}-${String(snapCounter).padStart(4, '0')}`;
+}
+
+function publicSnapshot(s) {
+  return {
+    request_id: s.request_id,
+    device_id: s.device_id,
+    status: s.status,               // capturing|completed|failed|timeout（unusable 由 usability 字段表达）
+    source: s.source || 'live',     // live | replay
+    created_at: s.created_at,
+    dispatched_at: s.dispatched_at || null,
+    board_ts: s.board_ts || null,
+    board_iso: s.board_iso || null,
+    recv_ts: s.recv_ts || null,
+    size: s.size || null,
+    bytes: s.bytes || 0,
+    seq: s.seq ?? null,
+    usability: s.usability || null,
+    error: s.error || null,
+    note: s.note || null,
+    late_frame: !!s.late_frame,
+    has_image: !!s.has_image,
+    image_url: s.has_image ? '/api/snapshot/' + s.request_id + '.jpg' : null,
+  };
+}
+
+function pushSnapshot(s) { broadcast({ type: 'snapshot', snapshot: publicSnapshot(s) }); }
+
+/** 启发式可用性预检：只依据字节量与尺寸，不是模型判断（如实标注） */
+function snapshotUsability(buf, size) {
+  const bytes = buf ? buf.length : 0;
+  const tooSmall = bytes < 1024;               // 极小 JPEG 常为纯色/极暗画面
+  return {
+    method: 'heuristic',
+    usable: !tooSmall,
+    reason: tooSmall ? '图像字节量极小，疑似纯色/极暗/遮挡画面（启发式预检，非模型判断）' : null,
+    bytes,
+  };
+}
+
+function enforceSnapshotRetention() {
+  const keep = config.snapshotKeep || 5;
+  const maxAgeMs = (config.snapshotRetentionMinutes || 60) * 60000;
+  const now = Date.now();
+  const items = [...SNAPSHOTS.values()].sort((a, b) => a.created_at - b.created_at);
+  // 数量上限：超出保留数的旧快照整条移除（列表与图像字节一起清，元数据在任务日志留痕）
+  while (items.length > keep) {
+    const old = items.shift();
+    try { fs.unlinkSync(path.join(SNAP_DIR, old.request_id + '.jpg')); } catch (_) {}
+    SNAPSHOTS.delete(old.request_id);
+    taskLog('snapshot_evicted', { request_id: old.request_id, reason: 'retention-keep' });
+  }
+  // 时间上限：过期快照只清图像字节，元数据留痕可查历史状态
+  for (const s of items) {
+    if (s.has_image && now - s.created_at > maxAgeMs) dropSnapshotImage(s);
+  }
+}
+
+function dropSnapshotImage(s) {
+  if (!s.has_image) return;
+  s.has_image = false;
+  s.bytes = 0;
+  s.note = (s.note ? s.note + ' ' : '') + '图像字节已按最少保留策略清除（元数据留痕）。';
+  try { fs.unlinkSync(path.join(SNAP_DIR, s.request_id + '.jpg')); } catch (_) {}
+  pushSnapshot(s);
+}
+
+function createSnapshotRequest() {
+  const s = {
+    request_id: newSnapshotId(),
+    device_id: state.deviceId || config.expectedDeviceId || null,
+    status: 'capturing',
+    source: 'live',
+    created_at: Date.now(),
+    has_image: false,
+  };
+  SNAPSHOTS.set(s.request_id, s);
+  const sent = sendCommand({ cmd: 'snap_once', request_id: s.request_id }, s.device_id);
+  if (sent) {
+    s.dispatched_at = Date.now();
+    s.channel = (port && port.isOpen) ? 'serial' : 'wifi';
+  } else {
+    s.note = '命令尚未送达设备（串口未打开、板端也未在轮询）。已入队等待；超时≠硬件故障。';
+  }
+  s.timer = setTimeout(() => onSnapshotTimeout(s.request_id), snapshotTimeoutMs());
+  taskLog('snapshot_created', { request_id: s.request_id, sent });
+  pushSnapshot(s);
+  enforceSnapshotRetention();
+  return s;
+}
+
+function onSnapshotTimeout(request_id) {
+  const s = SNAPSHOTS.get(request_id);
+  if (!s || s.status !== 'capturing') return;
+  s.timer = null;
+  s.status = 'timeout';
+  s.note = '未在限定时间内收到本次快照。超时≠硬件故障；上次成功图像不会被标为本次采集成功。';
+  taskLog('snapshot_timeout', { request_id });
+  pushSnapshot(s);
+}
+
+/** 板端 cam_error：采集失败（原因如实透传） */
+function onCamError(obj) {
+  const rid = obj.request_id;
+  const s = rid ? SNAPSHOTS.get(rid) : null;
+  if (!s) return;
+  if (s.status !== 'capturing') { s.late_frame = true; pushSnapshot(s); return; }
+  if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+  s.status = 'failed';
+  s.error = String(obj.reason || 'camera_error');
+  s.recv_ts = Date.now();
+  taskLog('snapshot_failed', { request_id: rid, error: s.error });
+  pushSnapshot(s);
+}
+
+/** 带 request_id 的 shot 帧：本次按需快照的实证 */
+function onSnapshotFrame(obj, buf, size) {
+  const rid = obj.request_id;
+  const s = SNAPSHOTS.get(rid);
+  if (!s) return;
+  if (s.status !== 'capturing') {
+    // 迟到帧：隔离，不改写终态（与第 6 周迟到观测同一语义）
+    s.late_frame = true;
+    taskLog('snapshot_late_frame', { request_id: rid, status: s.status });
+    pushSnapshot(s);
+    return;
+  }
+  if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+  s.board_ts = typeof obj.ts === 'number' ? obj.ts : null;
+  s.board_iso = obj.iso || null;
+  s.recv_ts = Date.now();
+  s.seq = typeof obj.seq === 'number' ? obj.seq : null;
+  s.size = size ? `${size.w}x${size.h}` : (obj.size || null);
+  s.bytes = buf.length;
+  s.has_image = true;
+  s.usability = snapshotUsability(buf, size);
+  // 采集成功即 completed；画面是否可用由 usability 字段单独表达（第 8 周模型判断前的启发式预检）
+  s.status = 'completed';
+  if (!s.usability.usable) s.note = s.usability.reason;
+  try {
+    if (!fs.existsSync(SNAP_DIR)) fs.mkdirSync(SNAP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(SNAP_DIR, s.request_id + '.jpg'), buf);
+  } catch (e) { s.error = '图像落盘失败：' + e.message; }
+  taskLog('snapshot_completed', { request_id: rid, status: s.status, bytes: s.bytes });
+  pushSnapshot(s);
+  enforceSnapshotRetention();
+}
+
+/** 回放图像上传：必须标注 source=replay，保留原采集时间，不冒充实时采集 */
+function createReplaySnapshot(body) {
+  let buf = null;
+  try { buf = Buffer.from(String(body.jpeg_b64 || ''), 'base64'); } catch (_) {}
+  if (!buf || !buf.length) return { ok: false, error: '缺少图像数据（jpeg_b64）' };
+  const size = jpegSize(buf);
+  const s = {
+    request_id: newSnapshotId(),
+    device_id: body.device_id || null,
+    status: 'completed',
+    source: 'replay',
+    created_at: Date.now(),
+    board_ts: body.captured_at ? Date.parse(body.captured_at) || null : null,
+    board_iso: body.captured_at || null,
+    recv_ts: Date.now(),
+    size: size ? `${size.w}x${size.h}` : null,
+    bytes: buf.length,
+    has_image: true,
+    usability: snapshotUsability(buf, size),
+    note: '回放图像（' + (body.note || '授权历史图像') + '）：非本次实时采集。',
+  };
+  SNAPSHOTS.set(s.request_id, s);
+  try {
+    if (!fs.existsSync(SNAP_DIR)) fs.mkdirSync(SNAP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(SNAP_DIR, s.request_id + '.jpg'), buf);
+  } catch (e) { s.error = '图像落盘失败：' + e.message; }
+  taskLog('snapshot_replay', { request_id: s.request_id });
+  pushSnapshot(s);
+  enforceSnapshotRetention();
+  return { ok: true, snapshot: publicSnapshot(s) };
+}
+
+function readSnapshotImage(request_id) {
+  const s = SNAPSHOTS.get(request_id);
+  if (s && s.has_image) {
+    try { return fs.readFileSync(path.join(SNAP_DIR, request_id + '.jpg')); } catch (_) {}
+  }
+  return null;
+}
+
+function recentSnapshots(n = 20) {
+  return [...SNAPSHOTS.values()].slice(-n).reverse().map(publicSnapshot);
+}
+
 function onCameraFrame(obj) {
   if (typeof obj.jpeg !== 'string' || !obj.jpeg.length) return;
   let buf;
@@ -906,6 +1232,10 @@ function onCameraFrame(obj) {
     cam.snapshotAt    = Date.now();
     cam.snapshotSize  = cam.size;
     cam.snapshotBytes = buf.length;
+    // 第 7 周：带 request_id 的 shot 帧是「按需快照」的实证，进快照请求表
+    if (typeof obj.request_id === 'string' && obj.request_id) {
+      onSnapshotFrame(obj, buf, sz);
+    }
   }
 
   // 推给所有正在观看的浏览器（直播流不含快照帧，避免抓拍瞬间画面尺寸突变）
@@ -1025,6 +1355,13 @@ function handleLine(line, source) {
           onCameraFrame(obj);
           return;
         }
+        // 第 7 周：板端采集失败事件（cam_error），路由到快照请求
+        if (obj.type === 'cam_error') {
+          stats.linesValid++;
+          pushRaw(trimmed, true);
+          onCamError(obj);
+          return;
+        }
         const n = {};
         for (const [k, v] of Object.entries(obj)) {
           if (META_KEYS.has(k) || META_NUMERIC_KEYS.has(k)) meta[k] = v;
@@ -1058,8 +1395,11 @@ function handleLine(line, source) {
   if (meta.mac) state.deviceMac = String(meta.mac);
   // 本组身份校验：未配置期望标识 -> 视为通过；配置后必须与上报 device 完全一致
   state.deviceVerified = !config.expectedDeviceId || state.deviceId === config.expectedDeviceId;
-  if (typeof meta.ts === 'number') { state.boardTs = meta.ts; state.boardIso = meta.iso || null; }
-  if (typeof meta.seq === 'number') state.seq = meta.seq;
+  // 第 15 周：乱序保护 —— 板端 seq 倒退的旧帧不覆盖新状态。
+  // 数据仍落盘为历史记录（带 out_of_order 标记），但实时状态/字段只前进不后退。
+  const outOfOrder = typeof meta.seq === 'number' && typeof state.seq === 'number' && meta.seq < state.seq;
+  if (typeof meta.ts === 'number' && !outOfOrder) { state.boardTs = meta.ts; state.boardIso = meta.iso || null; }
+  if (typeof meta.seq === 'number' && !outOfOrder) state.seq = meta.seq;
 
   // 双通道去重：同一帧的串口副本与 WiFi 副本 (device, seq) 相同，只认第一份。
   // 必须在任何副作用（状态更新 / 原始日志 / 落盘 / WebSocket 推送）之前返回。
@@ -1076,7 +1416,9 @@ function handleLine(line, source) {
   // 展示字段：去掉元数据（ts/seq/device/mac/iso 不画成传感器卡片）
   const disp = Object.assign({}, numbers, others);
   for (const k of [...META_KEYS, ...META_NUMERIC_KEYS]) delete disp[k];
-  state.fields = disp;
+  if (!outOfOrder) {
+    state.fields = disp;
+  }
   pushRaw(trimmed, true);
 
   // 远程采集：帧里带 request_id 即本次请求的「新观测」（数据本身照常落盘）
@@ -1084,9 +1426,19 @@ function handleLine(line, source) {
     onObservation(others.request_id, disp, recvTs, state.seq);
   }
 
+  // 第 10 周：补传标记（backfill=true）——按原观测时间记为历史，不刷新当前状态
+  // 第 15 周：乱序帧同样不刷新当前状态（但它仍是历史记录）
+  const backfill = others.backfill === true || others.backfill === 1 || others.backfill === 'true';
+  if (!outOfOrder) {
+    sourceTracker.onImuFrame({ boardTs: state.boardTs, recvTs, fields: disp, backfill });
+  }
+
   // 持久化：一帧真实观测 -> 一条记录（含板端时间与服务端接收时间，用于时间核对）
   storageSeq++;
-  const skew = (state.boardTs != null) ? (state.boardTs - recvTs) : null;
+  // 记录使用【本帧自己的】板端时间：乱序/补传帧也必须保留其原观测时刻
+  const recBoardTs = typeof meta.ts === 'number' ? meta.ts : state.boardTs;
+  const recBoardIso = meta.iso || (recBoardTs != null ? new Date(recBoardTs).toISOString() : state.boardIso);
+  const skew = (recBoardTs != null) ? (recBoardTs - recvTs) : null;
   const record = {
     seq: storageSeq,
     recv_ts: recvTs,
@@ -1095,10 +1447,12 @@ function handleLine(line, source) {
     device_mac: state.deviceMac,
     transport,
     src_ip: (source && source.ip) || (state.wifiSource && state.wifiSource.ip) || null,
-    board_ts: state.boardTs,
-    board_iso: state.boardIso,
+    board_ts: recBoardTs,
+    board_iso: recBoardIso,
     skew_ms: skew,
     fields: disp,
+    backfill: backfill || undefined,          // 第 10 周：补传观测留痕（原观测时间解释）
+    out_of_order: outOfOrder || undefined,    // 第 15 周：乱序旧帧仍留档，但不覆盖当前状态
   };
   appendRecord(record);
 
@@ -1325,7 +1679,8 @@ function readBody(req) {
     let body = '';
     req.on('data', (c) => {
       body += c;
-      if (body.length > 1e6) { req.destroy(); reject(new Error('payload too large')); }
+      if (body.length > 1e6 && !String(req.url || '').startsWith('/api/voice/')) { req.destroy(); reject(new Error('payload too large')); }
+      if (body.length > 8e6) { req.destroy(); reject(new Error('payload too large')); } // 语音音频上限 8MB（base64 后）
     });
     req.on('end', () => resolve(body));
     req.on('error', reject);
@@ -1340,11 +1695,70 @@ function json(res, code, obj) {
 
 nlAssist = require('./nl_assistant')({
   config, readRecords, createCollectRequest, REQUESTS, state, collectTimeoutMs,
+  taskLog, cancelCollectRequest,
+});
+onRequestFinalHook = nlAssist.onRequestFinal;
+
+// 第 5 周：语音链路（ASR/TTS 适配槽 + 会话留痕）；密钥只留服务端环境变量
+const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast });
+
+// 第 10 周：多源观测与当前状态（观测 ≠ 状态；未尝试/失败/成功/陈旧/no_fix）
+const sourceTracker = require('./source_tracker')({ config, taskLog, broadcast });
+
+// 第 11 周：多源证据交互上下文（三层 + 有限规则 + 时间窗）
+const contextEngine = require('./context_engine')({ config, sourceTracker, taskLog });
+
+// 第 12 周：显式偏好（确认/纠正/忽略/稍后/恢复默认；版本与回退）
+const preferenceStore = require('./preference_store')({ config, taskLog, broadcast });
+
+// 第 13 周：能力路由与运行位置清单（设备端/近端边缘/服务器；断网降级）
+const capabilityRouter = require('./capability_router')({ config, state, taskLog, broadcast });
+
+// 第 14 周：离线告知与恢复补传（发件箱四态；补传保留原时间）
+const outbox = require('./outbox')({ config, appendRecord, sourceTracker, taskLog, broadcast, state });
+
+// 第 15 周：事件去重（device+event_id 窗口内只处理一次；重复计数留痕）
+const eventStore = require('./event_store')({ config, taskLog, broadcast });
+
+// 第 16 周：体验指标（任务完成率/响应时间/打扰抑制/恢复成功率/两轮对照/真人测试登记）
+// 依赖 promptManager / testRunner，故在其后初始化（见下方 uxMetrics 赋值）
+
+// 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
+const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast, preferenceStore });
+
+// 第 8 周：视觉推理（画面可用性/遮挡保底任务；分数语义与拒识、人工纠正）
+const visionAssist = require('./vision_assistant')({
+  config, broadcast, taskLog,
+  getSnapshot: (id) => SNAPSHOTS.get(id) || null,
+  readSnapshotImage,
+  // 推理/纠正后交给询问管理器决定是否主动询问（第 9 周）
+  onAnalyzed: (a, trigger) => { promptManager.considerAnalysis(a, trigger); sourceTracker.onVisionAnalyzed(a); },
+});
+
+// 第 9 周：首轮完整任务测试（第 16 周第二轮对照复用）
+const testRunner = require('./test_runner')({
+  config, state, REQUESTS, SNAPSHOTS, createCollectRequest, cancelCollectRequest,
+  createSnapshotRequest, createReplaySnapshot, visionAssist, promptManager, readRecords, taskLog,
+  nlAssist, outbox, eventStore, takeCommand,
+  // 测试注入：与真实板端迟到观测同路径（onObservation），不新建私有通道
+  injectLateObservation: (rid) => onObservation(rid, { acc_x_g: 0.5, acc_y_g: 0.5, acc_z_g: 0.5 }, Date.now(), (state.seq || 0) + 1, true),
+  // 1×1 测试 JPEG（协议级测试图像，非真实场景）
+  testJpegB64: '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwcJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDs0NDT/wAALCAABAAEBAREA/8QAFAABAQAAAAAAAAAAAAAAAAAAAAv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AmgAAAP/Z',
+});
+
+// 第 16 周：体验指标（依赖 promptManager / testRunner，故放在二者之后）
+const uxMetrics = require('./ux_metrics')({
+  config, taskLog, taskLogEntries, REQUESTS, promptManager, preferenceStore, testRunner, outbox,
 });
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
+
+  // 第 5 周：语音能力清单（须在静态路由之前，路径含 /api/）
+  if (p === '/api/voice/capabilities' && req.method === 'GET') {
+    return json(res, 200, Object.assign({ ok: true }, voiceAssist.capabilities()));
+  }
 
   if (p === '/ws' || p === '/ws/') { res.writeHead(426); return res.end(); }
 
@@ -1520,6 +1934,78 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, await nlAssist.ask(body));
   }
 
+  // ---- 第 5 周：语音链路 ----
+  // 音频入口：base64 音频 → 服务端 ASR → 复用第 4 周任务 → 可播报回复
+  if (p === '/api/voice/ask' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) { return json(res, 400, { error: 'bad json' }); }
+    return json(res, 200, await voiceAssist.ask(body));
+  }
+
+  // 浏览器近端识别结果入口（Web Speech 文本回传，同样留痕、同样受限工具）
+  if (p === '/api/voice/transcript' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, await voiceAssist.askText(body));
+  }
+
+  // TTS：文本 → 服务端合成音频（未配置时如实返回不可用）
+  if (p === '/api/voice/tts' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, await voiceAssist.ttsEndpoint(body));
+  }
+
+  // TTS 音频取回（内存缓存，最近 10 条）
+  if (p.startsWith('/api/voice/tts/') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/voice/tts/'.length).replace(/\.wav$/, ''));
+    const a = voiceAssist.getTtsAudio(id);
+    if (!a) return json(res, 404, { error: 'tts audio not found or expired' });
+    res.writeHead(200, { 'Content-Type': a.mime, 'Content-Length': a.buf.length, 'Cache-Control': 'no-store' });
+    return res.end(a.buf);
+  }
+
+  // 语音会话留痕（voice_id + 阶段时间戳，第 6 周时序测量复用）
+  if (p === '/api/voice/sessions' && req.method === 'GET') {
+    return json(res, 200, { ok: true, sessions: voiceAssist.recentSessions(20), nl_sessions: nlAssist.recentNlSessions(20) });
+  }
+
+  // ---- 第 6 周：任务澄清与停止 ----
+  // 异步任务入口：立即返回 request_id/session_id，可中途停止（区别于同步 /api/ask）
+  if (p === '/api/voice/task' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = nlAssist.startTask(body);
+    if (!out.async) {
+      // 查询类任务同步完成即可
+      const r = await nlAssist.ask(body);
+      return json(res, 200, Object.assign({ ok: true }, r));
+    }
+    return json(res, 200, Object.assign({ ok: true }, out));
+  }
+
+  // 停止：澄清中关闭会话；执行中取消底层请求并隔离迟到结果；播报由前端停止
+  if (p === '/api/voice/stop' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    if (body.request_id && !body.session_id) {
+      const ok = cancelCollectRequest(String(body.request_id), 'user-stop');
+      return json(res, ok ? 200 : 404, ok ? { ok: true, cancelled: true, request_id: body.request_id } : { ok: false, error: '请求不存在或已处于终态。' });
+    }
+    const out = nlAssist.stopSession(String(body.session_id || ''));
+    return json(res, out.ok ? 200 : 404, out);
+  }
+
+  // 任务时序日志（request_id/session_id 关联；同一服务端时钟，响应时间可计算）
+  if (p === '/api/task-log' && req.method === 'GET') {
+    const rid = url.searchParams.get('request_id');
+    const sid = url.searchParams.get('session_id');
+    let entries = taskLogEntries;
+    if (rid) entries = entries.filter((e) => e.request_id === rid);
+    if (sid) entries = entries.filter((e) => e.session_id === sid);
+    return json(res, 200, { ok: true, count: entries.length, entries: entries.slice(-200) });
+  }
+
   // ---- 远程采集：创建一次请求并下发 ----
   if (p === '/api/collect' && req.method === 'POST') {
     const r = createCollectRequest();
@@ -1689,6 +2175,293 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, help: publicHelp() });
     }
     return json(res, 400, { error: 'unknown action' });
+  }
+
+  // ---- 第 7 周：按需环境快照 ----
+  // 创建一次快照请求（snap_once 带 request_id；只在请求触发后取图）
+  if (p === '/api/snapshot' && req.method === 'POST') {
+    const s = createSnapshotRequest();
+    return json(res, 200, { ok: true, request: publicSnapshot(s) });
+  }
+
+  // 快照列表（元数据留痕；图像字节按最少保留策略清除）
+  if (p === '/api/snapshot' && req.method === 'GET') {
+    return json(res, 200, { ok: true, keep: config.snapshotKeep || 5, retentionMinutes: config.snapshotRetentionMinutes || 60, snapshots: recentSnapshots(20) });
+  }
+
+  // 回放图像上传（必须标注 source=replay，保留原采集时间）
+  if (p === '/api/snapshot/replay' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) { return json(res, 400, { error: 'bad json' }); }
+    const out = createReplaySnapshot(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 单张快照图像（须先于 /api/snapshot/<id> 匹配）
+  if (p.startsWith('/api/snapshot/') && p.endsWith('.jpg') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/snapshot/'.length, -4));
+    const buf = readSnapshotImage(id);
+    if (!buf) return json(res, 404, { error: '图像不存在或已按最少保留策略清除' });
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+    return res.end(buf);
+  }
+
+  // 单个快照请求状态
+  if (p.startsWith('/api/snapshot/') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/snapshot/'.length));
+    const s = SNAPSHOTS.get(id);
+    if (!s) return json(res, 404, { error: 'snapshot not found' });
+    return json(res, 200, { snapshot: publicSnapshot(s) });
+  }
+
+  // ---- 第 8 周：视觉推理反馈 ----
+  // 对一张快照做模型推理（保底任务：画面可用性/遮挡；未配置模型时如实 unavailable）
+  if (p === '/api/vision/analyze' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = await visionAssist.analyze(body);
+    return json(res, out.ok ? 200 : 404, out);
+  }
+
+  // 人工纠正：原结果保留，纠正记录追加（高分误判样例对照）
+  if (p === '/api/vision/correct' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = visionAssist.correct(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 分析记录列表（可按输入快照过滤：输入—结果—反馈一一对应）
+  if (p === '/api/vision/analyses' && req.method === 'GET') {
+    const rid = url.searchParams.get('request_id');
+    return json(res, 200, { ok: true, configured: visionAssist.configured(), analyses: visionAssist.listAnalyses(rid) });
+  }
+
+  // 单条分析记录
+  if (p.startsWith('/api/vision/analysis/') && req.method === 'GET') {
+    const id = decodeURIComponent(p.slice('/api/vision/analysis/'.length));
+    const a = visionAssist.getAnalysis(id);
+    if (!a) return json(res, 404, { error: 'analysis not found' });
+    return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
+  }
+
+  // ---- 第 15 周：重复/迟到/过期任务治理 ----
+  // 事件入口：同一 (device, event_id) 在去重窗口内只处理一次
+  if (p === '/api/event' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = eventStore.ingest(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  if (p === '/api/events' && req.method === 'GET') {
+    return json(res, 200, eventStore.list(url.searchParams.get('device') || null));
+  }
+
+  // ---- 第 14 周：离线与补传 ----
+  // 链路状态（课堂可控注入，明确标注模拟；真实断网在实物验证）
+  if (p === '/api/link' && req.method === 'GET') {
+    return json(res, 200, outbox.linkStatus());
+  }
+
+  if (p === '/api/link' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, outbox.setLink(body));
+  }
+
+  // 本地保存观测（离线 pending；在线即发）
+  if (p === '/api/outbox' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = outbox.enqueue(body);
+    return json(res, out.ok ? 200 : 507, out);
+  }
+
+  if (p === '/api/outbox' && req.method === 'GET') {
+    return json(res, 200, outbox.list());
+  }
+
+  // 受控重试
+  if (p === '/api/outbox/retry' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = outbox.retry(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 清空条目（默认保留待发送；all=true 显式丢弃全部，留痕）
+  if (p === '/api/outbox/clear' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, outbox.clear(body));
+  }
+
+  // ---- 第 13 周：能力路由与运行位置 ----
+  if (p === '/api/capabilities' && req.method === 'GET') {
+    return json(res, 200, { ok: true, simulatedOffline: capabilityRouter.isOffline(), capabilities: capabilityRouter.capabilities() });
+  }
+
+  if (p === '/api/capabilities/route' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = capabilityRouter.route(String(body.task || ''));
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 课堂可控断网注入（明确标注模拟；真实断网测试在实物上进行）
+  if (p === '/api/capabilities/simulate-offline' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, capabilityRouter.setOffline(body.offline));
+  }
+
+  // 目标端推理接入记录（device/edge；verified=false 直至实物验收）
+  if (p === '/api/device-inference' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, capabilityRouter.recordInference(body));
+  }
+
+  if (p === '/api/device-inference' && req.method === 'GET') {
+    return json(res, 200, { ok: true, records: capabilityRouter.listInference() });
+  }
+
+  // ---- 第 12 周：用户偏好 ----
+  if (p === '/api/preferences' && req.method === 'GET') {
+    return json(res, 200, preferenceStore.get());
+  }
+
+  // set | snooze | reset | rollback | clear_feedback
+  if (p === '/api/preferences' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = preferenceStore.apply(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 前后对照统计（提醒/抑制/反馈计数）
+  if (p === '/api/preferences/stats' && req.method === 'GET') {
+    return json(res, 200, preferenceStore.getStats());
+  }
+
+  // ---- 第 11 周：多源证据交互上下文 ----
+  // 三层对照：原始观测 → 派生状态 → 交互决策（已知事实＋待确认追问）
+  if (p === '/api/context' && req.method === 'GET') {
+    return json(res, 200, Object.assign({ ok: true }, contextEngine.build()));
+  }
+
+  // ---- 第 10 周：多源状态 ----
+  // 各源独立状态与数据年龄（未尝试/失败/成功/陈旧/no_fix）
+  if (p === '/api/sources' && req.method === 'GET') {
+    return json(res, 200, { ok: true, serverTime: Date.now(), sources: sourceTracker.allSources() });
+  }
+
+  // 通用源事件：gnss / network / vision（ok | no_fix | error）
+  if (p === '/api/source-event' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = sourceTracker.onSourceEvent(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // ---- 第 9 周：主动询问 ----
+  if (p === '/api/prompts' && req.method === 'GET') {
+    return json(res, 200, { ok: true, cooldownMs: config.promptCooldownMs || 30000, prompts: promptManager.listPrompts(20), pending: promptManager.pendingPrompts() });
+  }
+
+  // 用户回应：confirm（重拍）/ ignore（忽略，进入冷却）
+  if (p === '/api/prompts/respond' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = promptManager.respond(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // ---- 第 9 周：首轮完整任务测试（第 16 周第二轮对照复用）----
+  if (p === '/api/test-run' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, await testRunner.run(body));
+  }
+
+  if (p === '/api/test-run' && req.method === 'GET') {
+    return json(res, 200, { ok: true, runs: testRunner.listRuns(), cases: testRunner.CASE_NAMES, metrics: uxMetrics.snapshot() });
+  }
+
+  // ---- 第 16 周：体验指标 / 两轮对照 / 真人任务测试登记 ----
+  if (p === '/api/metrics' && req.method === 'GET') {
+    return json(res, 200, uxMetrics.snapshot());
+  }
+
+  if (p === '/api/tests/compare' && req.method === 'GET') {
+    const r1 = Number(url.searchParams.get('r1')) || 1;
+    const r2 = Number(url.searchParams.get('r2')) || 2;
+    const out = uxMetrics.compare(r1, r2);
+    return json(res, out.ok ? 200 : 404, out);
+  }
+
+  if (p === '/api/user-tests' && req.method === 'GET') {
+    return json(res, 200, uxMetrics.listUserTests());
+  }
+
+  // 真人任务测试登记（T12）：必填字段缺一即拒绝，不补造参与者或成功率
+  if (p === '/api/user-tests' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = uxMetrics.addUserTest(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // ---- 第 18 周：现场验收清单（一次性汇总可运行性、证据与未完成项）----
+  if (p === '/api/acceptance' && req.method === 'GET') {
+    const caps = capabilityRouter.capabilities();
+    const runs = testRunner.listRuns();
+    const latest = runs[0] || null;
+    const snap = uxMetrics.snapshot();
+    return json(res, 200, {
+      ok: true,
+      version: 'course-w18',
+      at: Date.now(),
+      build: {
+        node: process.version,
+        uptime_s: Math.round((Date.now() - stats.startedAt) / 1000),
+        storage_enabled: !!config.storageEnabled,
+        expected_device_id: config.expectedDeviceId,
+      },
+      runtime: {
+        connected: !!state.connected,
+        transport: state.transport,
+        device_id: state.deviceId,
+        report_paused: !!state.reportPaused,
+        downlink: (port && port.isOpen) ? 'serial' : (wifiDownlinkActive() ? 'wifi' : null),
+      },
+      tests: {
+        recorded_runs: runs.length,
+        latest: latest ? { run_id: latest.run_id, round: latest.round, version: latest.version, summary: latest.summary } : null,
+        note: '自动化用例为协议级；真人 T12 需现场组织并登记。',
+      },
+      metrics: snap,
+      capabilities: {
+        verified: caps.filter((c) => c.verified).map((c) => c.name),
+        pending: caps.filter((c) => !c.verified).map((c) => ({ name: c.name, note: c.note })),
+      },
+      migration: {
+        module: 'migration/confirm-cancel.js',
+        scenario_proof: '温度→风扇（与视觉无关）',
+        self_test_cases: 6,
+        decoupled: true,
+      },
+      pending_items: [
+        '板端 snap_once（按需快照）固件支持',
+        '板端 stop_collect（执行中取消）固件支持',
+        '真实视觉基线 / LLM / ASR / TTS 授权服务实测',
+        '目标端（ESP-DL）运行包实物验收',
+        '真人同伴任务测试（T12）与现场小修改',
+        '真实断网/恢复（非注入）与真板数值重测',
+      ],
+      disclaimer: '本清单只陈述已有证据；未验证项列在 pending_items，不写成通过。',
+    });
   }
 
   // ---- 波特率探测 ----
@@ -1882,6 +2655,8 @@ wss.on('connection', (ws) => {
 /* 下行通道变化时主动推送：板端开始 / 停止经 WiFi 轮询取命令 */
 let lastDownlinkKind = null;
 setInterval(() => {
+  sourceTracker.tick();   // 第 10 周：各源新鲜度重算（fresh 超龄 → stale）
+  expireUndeliveredRequests();   // 第 15 周：未送达请求按命令有效期收尾（expired）
   const kind = (port && port.isOpen) ? 'serial' : (wifiDownlinkActive() ? 'wifi' : null);
   if (kind !== lastDownlinkKind) {
     lastDownlinkKind = kind;

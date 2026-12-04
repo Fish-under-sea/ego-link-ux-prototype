@@ -74,3 +74,16 @@ test/.test-data/*
 
 test/.nl-test-config.json
 test/.nl-test-fb-config.json
+test/.voice-test-config.json
+test/.task-control-test-config.json
+test/.snapshot-test-config.json
+test/.vision-test-config.json
+test/.proactive-test-config.json
+test/.multisource-test-config.json
+test/.context-test-config.json
+test/.preference-test-config.json
+test/.capability-test-config.json
+test/.offline-test-config.json
+test/.dedup-test-config.json
+data/snapshots/
+test/.ux-test-config.json

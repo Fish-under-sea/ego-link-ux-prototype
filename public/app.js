@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources', 'caps', 'outbox', 'metrics'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -1484,9 +1484,14 @@ connect();
   function renderNl(d) {
     const L = [];
     L.push('[' + (d.mode || '?') + (d.fallback ? '，语言服务不可达→回退基线' : '') + '] 意图=' + d.intent + (d.tool ? '  工具=' + d.tool : ''));
+    if (d.session_id) L.push('会话=' + d.session_id + '（' + (d.session_status || '?') + '）');
     L.push('');
     L.push(d.reply || '(无回复)');
-    if (d.clarify && d.clarify.length) { L.push(''); L.push('可选操作：' + d.clarify.join(' ／ ')); }
+    if (d.clarify && d.clarify.length) {
+      L.push(''); L.push('可选操作：' + d.clarify.join(' ／ '));
+      // 第 6 周：澄清可二选一 / 重新输入 / 停止
+      showClarify(d.session_id);
+    } else { hideClarify(); }
     const e = d.evidence || null;
     if (e) {
       if (e.value && Object.keys(e.value).length) { L.push(''); L.push('证据数值：' + JSON.stringify(e.value)); }
@@ -1510,5 +1515,709 @@ connect();
   }
   btn.addEventListener('click', send);
   input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') send(); });
+
+  /* 第 6 周：澄清选项 / 停止按钮（有限多轮上下文） */
+  const row = document.getElementById('nlClarifyRow');
+  function hideClarify() { if (row) row.classList.add('hidden'); }
+  function showClarify(sid) {
+    if (!row) return;
+    row.classList.remove('hidden');
+    row.dataset.sid = sid || '';
+  }
+  async function clarifyAct(body) {
+    const sid = row ? row.dataset.sid : '';
+    if (!sid) return;
+    out.textContent = '处理中…';
+    try {
+      const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ session_id: sid }, body)) });
+      renderNl(await r.json());
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  }
+  const c1 = document.getElementById('nlChoice1');
+  const c2 = document.getElementById('nlChoice2');
+  const cs = document.getElementById('nlStop');
+  if (c1) c1.addEventListener('click', () => clarifyAct({ choice: 1 }));
+  if (c2) c2.addEventListener('click', () => clarifyAct({ choice: 2 }));
+  if (cs) cs.addEventListener('click', async () => {
+    const sid = row ? row.dataset.sid : '';
+    if (!sid) return;
+    try {
+      const r = await fetch('/api/voice/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: sid }) });
+      const d = await r.json();
+      out.textContent = d.ok ? '已停止本会话。迟到结果将被隔离，不会播报或执行。' : ('停止失败：' + (d.error || ''));
+      hideClarify();
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  });
 })();
 
+
+/* ---------- 第 5 周：语音助手页（按键说话 → 识别 → 任务 → 播报） ---------- */
+(function initVoice() {
+  const btn = document.getElementById('btnTalk');
+  const stopBtn = document.getElementById('btnSpeakStop');
+  const out = document.getElementById('voiceOut');
+  const loc = document.getElementById('voiceLoc');
+  const stages = document.getElementById('voiceStages');
+  if (!btn || !out) return;
+  const NLJ = String.fromCharCode(10);
+
+  function setStage(name, err) {
+    for (const el of stages.querySelectorAll('.vstage')) {
+      el.classList.toggle('on', el.dataset.s === name && !err);
+      el.classList.toggle('err', el.dataset.s === name && !!err);
+    }
+  }
+
+  // 能力清单：识别/合成运行在哪一端，如实展示
+  fetch('/api/voice/capabilities').then((r) => r.json()).then((c) => {
+    if (loc) loc.textContent = '识别=' + (c.asr.server ? '服务端授权服务' : '浏览器近端（Web Speech）') +
+      '，播报=' + (c.tts.server ? '服务端授权服务' : '浏览器近端合成');
+  }).catch(() => { if (loc) loc.textContent = '未知'; });
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let rec = null, listening = false, finalText = '';
+
+  function speak(d) {
+    // 优先服务端音频；否则浏览器近端合成（位置如实标注）
+    setStage('speaking');
+    stopBtn.disabled = false;
+    const done = () => { stopBtn.disabled = true; setStage(null); };
+    if (d.tts && d.tts.url) {
+      const a = new Audio(d.tts.url);
+      a.onended = done; a.onerror = done;
+      a.play().catch(done);
+      stopBtn.onclick = () => { a.pause(); done(); };
+    } else if (window.speechSynthesis) {
+      const u = new SpeechSynthesisUtterance(d.reply || '');
+      u.lang = 'zh-CN';
+      u.onend = done; u.onerror = done;
+      speechSynthesis.speak(u);
+      stopBtn.onclick = () => { speechSynthesis.cancel(); done(); };
+    } else { done(); }
+  }
+
+  function renderVoice(d) {
+    const L = [];
+    L.push('阶段=' + d.stage + (d.voice_id ? '  voice_id=' + d.voice_id : ''));
+    if (d.session_id) L.push('会话=' + d.session_id + (d.session_status ? '（' + d.session_status + '）' : ''));
+    if (d.transcript) L.push('识别文本：' + d.transcript);
+    L.push('');
+    L.push(d.reply || '(无回复)');
+    // 第 6 周：语音澄清同样可二选一 / 停止
+    if (d.task && d.task.intent === 'clarify' && d.task.session_id) showVoiceClarify(d.task.session_id);
+    else hideVoiceClarify();
+    if (d.task && d.task.evidence) {
+      const e = d.task.evidence;
+      L.push('');
+      L.push('证据：' + JSON.stringify(e.value || e.observation || { stage: e.stage || null, request_id: e.request_id || null }));
+      if (e.observed_at) L.push('采集时间：' + e.observed_at);
+      if (e.stale) L.push('状态：未更新（保留原采集时间）');
+    }
+    if (d.tts) L.push('播报位置：' + (d.tts.location || '?') + (d.tts.available ? '' : '（不可用：' + (d.tts.error || d.tts.note || '') + '）'));
+    out.textContent = L.join(NLJ);
+  }
+
+  async function submitTranscript(text) {
+    setStage('executing');
+    try {
+      const r = await fetch('/api/voice/transcript', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript: text, source: 'browser-mic' }),
+      });
+      const d = await r.json();
+      renderVoice(d);
+      if (d.stage === 'done') speak(d); else setStage(null);
+    } catch (err) {
+      out.textContent = '请求失败：' + err + '（文字入口仍可用）';
+      setStage('executing', true);
+    }
+  }
+
+  if (!SR) {
+    btn.disabled = true;
+    btn.title = '当前浏览器不支持 Web Speech 识别，请使用「语言助手」页的文字输入';
+    out.textContent = '当前浏览器不支持近端语音识别。请使用「语言助手」页文字输入；或配置服务端授权识别服务后走 /api/voice/ask。';
+    return;
+  }
+
+  function start() {
+    if (listening) return;
+    finalText = '';
+    rec = new SR();
+    rec.lang = 'zh-CN';
+    rec.interimResults = true;
+    rec.continuous = false;
+    listening = true;
+    btn.classList.add('rec');
+    setStage('recording');
+    out.textContent = '正在录音…松开按钮结束。';
+    rec.onresult = (ev) => {
+      let interim = '';
+      for (const r of ev.results) { if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript; }
+      out.textContent = '识别中：' + (finalText || interim);
+      setStage('recognizing');
+    };
+    rec.onerror = (ev) => {
+      listening = false; btn.classList.remove('rec');
+      const why = ev.error === 'no-speech' ? '没有听到语音（无声）' : ('识别失败：' + ev.error);
+      out.textContent = why + '。请重试，或改用文字输入。';
+      setStage('recognizing', true);
+    };
+    rec.onend = () => {
+      listening = false; btn.classList.remove('rec');
+      if (finalText.trim()) submitTranscript(finalText.trim());
+      else if (!out.textContent.startsWith('识别失败') && !out.textContent.startsWith('没有听到')) {
+        out.textContent = '没有听清有效语句。请再说一次，或改用文字输入。';
+        setStage('recognizing', true);
+      }
+    };
+    try { rec.start(); } catch (_) { listening = false; btn.classList.remove('rec'); }
+  }
+  function stop() { if (listening && rec) { try { rec.stop(); } catch (_) {} } }
+
+  btn.addEventListener('mousedown', start);
+  btn.addEventListener('mouseup', stop);
+  btn.addEventListener('mouseleave', stop);
+  btn.addEventListener('touchstart', (e) => { e.preventDefault(); start(); });
+  btn.addEventListener('touchend', (e) => { e.preventDefault(); stop(); });
+
+  /* 第 6 周：语音澄清选项与停止（执行中取消 → 迟到结果隔离；播报中停止 → 前端 cancel） */
+  const vrow = document.getElementById('voiceClarifyRow');
+  function hideVoiceClarify() { if (vrow) vrow.classList.add('hidden'); }
+  function showVoiceClarify(sid) { if (vrow) { vrow.classList.remove('hidden'); vrow.dataset.sid = sid; } }
+  async function voiceClarify(body) {
+    const sid = vrow ? vrow.dataset.sid : '';
+    if (!sid) return;
+    setStage('executing');
+    try {
+      const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ session_id: sid }, body)) });
+      const d = await r.json();
+      if (d.ok === false) { out.textContent = d.error || '会话不可用'; hideVoiceClarify(); setStage(null); return; }
+      renderVoice({ stage: 'done', reply: d.reply, task: d, session_id: d.session_id, session_status: d.session_status, tts: { location: 'browser', available: true } });
+      if (d.intent !== 'clarify') speak({ reply: d.reply, tts: null });
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  }
+  const vc1 = document.getElementById('voiceChoice1');
+  const vc2 = document.getElementById('voiceChoice2');
+  const vs = document.getElementById('voiceStop');
+  if (vc1) vc1.addEventListener('click', () => voiceClarify({ choice: 1 }));
+  if (vc2) vc2.addEventListener('click', () => voiceClarify({ choice: 2 }));
+  if (vs) vs.addEventListener('click', async () => {
+    const sid = vrow ? vrow.dataset.sid : '';
+    if (window.speechSynthesis) speechSynthesis.cancel();
+    if (!sid) { setStage(null); return; }
+    try {
+      const r = await fetch('/api/voice/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: sid }) });
+      const d = await r.json();
+      out.textContent = d.ok ? '已停止。迟到结果将被隔离，不会重新播报或触发动作。' : ('停止失败：' + (d.error || ''));
+    } catch (err) { out.textContent = '请求失败：' + err; }
+    hideVoiceClarify(); setStage(null);
+  });
+})();
+
+/* ---------- 第 7 周：环境快照页 ---------- */
+(function initSnap() {
+  const btn = document.getElementById('btnSnap');
+  const status = document.getElementById('snapStatus');
+  const view = document.getElementById('snapView');
+  const meta = document.getElementById('snapMeta');
+  const list = document.getElementById('snapList');
+  if (!btn || !view) return;
+  const NLJ = String.fromCharCode(10);
+  const STATUS_CN = { capturing: '采集中…', completed: '采集成功', failed: '采集失败', timeout: '超时（未收到本次图像）' };
+  let current = null;
+
+  function render(s) {
+    if (!s) return;
+    current = s.request_id;
+    status.textContent = STATUS_CN[s.status] || s.status;
+    if (s.has_image && s.image_url) {
+      view.innerHTML = '<img alt="环境快照" src="' + s.image_url + '?t=' + (s.recv_ts || 0) + '" style="max-width:100%;border-radius:8px" />';
+    } else if (s.status === 'capturing') {
+      view.innerHTML = '<div class="empty">正在等待板端回传本次快照…</div>';
+    } else {
+      view.innerHTML = '<div class="empty">' + (STATUS_CN[s.status] || s.status) + '：本次没有可用图像（不以旧图冒充）。</div>';
+    }
+    const L = [];
+    L.push('request_id=' + s.request_id + '  来源=' + (s.source || 'live'));
+    L.push('状态=' + s.status + (s.error ? '  原因=' + s.error : ''));
+    if (s.board_iso || s.board_ts) L.push('采集时间：' + (s.board_iso || new Date(s.board_ts).toISOString()));
+    if (s.recv_ts) L.push('服务端接收：' + new Date(s.recv_ts).toISOString());
+    if (s.size) L.push('尺寸：' + s.size + '  字节：' + s.bytes);
+    if (s.usability) L.push('可用性预检（' + s.usability.method + '，非模型）：' + (s.usability.usable ? '可用' : '疑似不可用 — ' + (s.usability.reason || '')));
+    if (s.late_frame) L.push('⚠ 收到迟到帧：已隔离留痕，不改写本次终态。');
+    if (s.note) L.push(s.note);
+    meta.textContent = L.join(NLJ);
+    // 第 8 周：采集成功后可做模型推理（未配置模型时如实提示）
+    const vbtn = document.getElementById('btnAnalyze');
+    if (vbtn) { vbtn.disabled = s.status !== 'completed' || !s.has_image; vbtn.dataset.rid = s.request_id; }
+  }
+
+  async function refreshList() {
+    try {
+      const d = await (await fetch('/api/snapshot')).json();
+      list.innerHTML = (d.snapshots || []).map((s) =>
+        '<div class="snap-item">' + (s.has_image ? '<a href="' + s.image_url + '" target="_blank">' + s.request_id + '</a>' : s.request_id) +
+        ' · ' + (STATUS_CN[s.status] || s.status) + ' · ' + (s.source || 'live') + (s.board_iso ? ' · ' + s.board_iso : '') + '</div>'
+      ).join('') || '<div class="empty">暂无快照记录</div>';
+    } catch (_) {}
+  }
+
+  btn.addEventListener('click', async () => {
+    status.textContent = '提交中…';
+    try {
+      const d = await (await fetch('/api/snapshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+      render(d.request);
+      // 轮询本次请求直至终态（WS 也会推，双保险）
+      const rid = d.request.request_id;
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        const cur = (await (await fetch('/api/snapshot/' + rid)).json()).snapshot;
+        if (cur) { render(cur); if (cur.status !== 'capturing') break; }
+      }
+      refreshList();
+    } catch (err) { status.textContent = '请求失败：' + err; }
+  });
+
+  const replayBtn = document.getElementById('btnReplay');
+  const replayFile = document.getElementById('replayFile');
+  if (replayBtn) replayBtn.addEventListener('click', async () => {
+    const f = replayFile && replayFile.files && replayFile.files[0];
+    if (!f) { meta.textContent = '请先选择一张 JPEG 图像。'; return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const b64 = String(reader.result).split(',')[1] || '';
+      try {
+        const d = await (await fetch('/api/snapshot/replay', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jpeg_b64: b64, captured_at: new Date(f.lastModified).toISOString(), note: '课堂授权回放图像' }) })).json();
+        if (d.ok) { render(d.snapshot); refreshList(); } else meta.textContent = '回放上传失败：' + (d.error || '');
+      } catch (err) { meta.textContent = '请求失败：' + err; }
+    };
+    reader.readAsDataURL(f);
+  });
+
+  refreshList();
+})();
+
+/* ---------- 第 8 周：视觉推理反馈（快照页内） ---------- */
+(function initVision() {
+  const btn = document.getElementById('btnAnalyze');
+  const out = document.getElementById('visionOut');
+  const row = document.getElementById('visionCorrectRow');
+  if (!btn || !out) return;
+  const NLJ = String.fromCharCode(10);
+  let lastAid = null;
+
+  function renderVision(d) {
+    const L = [];
+    if (!d.ok) { out.textContent = d.error || '推理失败'; return; }
+    const r = d.result || {};
+    lastAid = d.analysis_id || null;
+    L.push('analysis_id=' + d.analysis_id + '  运行位置=' + (r.location || '?'));
+    L.push('判定=' + r.verdict + (r.label ? '  标签=' + r.label : '') + (r.score != null ? '  原始分数=' + r.score + '（' + r.score_type + '，未经校准）' : ''));
+    if (r.model_version) L.push('模型版本=' + r.model_version);
+    L.push('');
+    L.push(d.reply || '');
+    out.textContent = L.join(NLJ);
+    if (row) row.classList.toggle('hidden', !(r.verdict === 'accepted' || r.verdict === 'rejected'));
+  }
+
+  btn.addEventListener('click', async () => {
+    const rid = btn.dataset.rid;
+    if (!rid) return;
+    out.textContent = '推理中…';
+    try {
+      const d = await (await fetch('/api/vision/analyze', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request_id: rid }) })).json();
+      renderVision(d);
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  });
+
+  async function correct(label) {
+    if (!lastAid) return;
+    try {
+      const d = await (await fetch('/api/vision/correct', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ analysis_id: lastAid, corrected_label: label, note: '用户人工纠正' }) })).json();
+      out.textContent = d.ok ? (d.analysis.reply + NLJ + '（原模型结果保留，用于失败样例对照）') : ('纠正失败：' + (d.error || ''));
+      if (row) row.classList.add('hidden');
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  }
+  const cu = document.getElementById('btnCorrectUsable');
+  const co = document.getElementById('btnCorrectOccluded');
+  if (cu) cu.addEventListener('click', () => correct('usable'));
+  if (co) co.addEventListener('click', () => correct('occluded'));
+})();
+
+/* ---------- 第 9 周：主动询问页 + 首轮测试 ---------- */
+(function initPrompts() {
+  const list = document.getElementById('promptList');
+  const badge = document.getElementById('promptBadge');
+  if (!list) return;
+  const NLJ = String.fromCharCode(10);
+  const STATUS_CN = { pending: '等待回应', confirmed: '已确认重拍', ignored: '已忽略', expired: '已过期' };
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/prompts')).json();
+      const items = d.prompts || [];
+      const pending = (d.pending || []).length;
+      if (badge) { badge.textContent = pending || ''; badge.classList.toggle('hidden', !pending); }
+      list.innerHTML = items.map((p) => {
+        const btns = p.status === 'pending'
+          ? '<button data-act="confirm" data-id="' + p.prompt_id + '">确认重拍</button> <button data-act="ignore" data-id="' + p.prompt_id + '">忽略</button>'
+          : '';
+        return '<div class="snap-item">' + p.question + ' · ' + (STATUS_CN[p.status] || p.status) +
+          ' · 触发=' + p.trigger + (p.followup_request_id ? ' · 重拍=' + p.followup_request_id : '') + ' ' + btns + '</div>';
+      }).join('') || '<div class="empty">暂无主动询问。</div>';
+      for (const b of list.querySelectorAll('button[data-act]')) {
+        b.addEventListener('click', async () => {
+          await fetch('/api/prompts/respond', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt_id: b.dataset.id, action: b.dataset.act }) });
+          refresh();
+        });
+      }
+    } catch (_) {}
+  }
+
+  const btn = document.getElementById('btnTestRun');
+  const out = document.getElementById('testRunOut');
+  if (btn) btn.addEventListener('click', async () => {
+    out.textContent = '测试运行中…';
+    try {
+      const d = await (await fetch('/api/test-run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ round: 1, cases: ['T01b', 'T03', 'T04', 'T05', 'T06', 'T08'] }) })).json();
+      const L = ['run_id=' + d.run_id + '  版本=' + d.version,
+        '汇总：' + d.summary.passed + ' 通过 / ' + d.summary.failed + ' 失败 / ' + d.summary.skipped + ' 跳过（共 ' + d.summary.total + '）', ''];
+      for (const r of d.results) {
+        L.push((r.pass ? '✓' : (r.skip ? '○' : '✗')) + ' ' + r.case + '（' + r.ms + 'ms）');
+        L.push('  预期：' + r.expected);
+        L.push('  实际：' + r.actual + (r.skip ? '（跳过：' + r.skip + '）' : ''));
+      }
+      out.textContent = L.join(NLJ);
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  });
+
+  refresh();
+  setInterval(refresh, 5000);
+
+  /* 第 12 周：偏好管理（关闭/稍后/恢复默认/回退/清除反馈） */
+  const prefOut = document.getElementById('prefOut');
+  async function refreshPrefs() {
+    if (!prefOut) return;
+    try {
+      const d = await (await fetch('/api/preferences')).json();
+      const NLJ3 = String.fromCharCode(10);
+      const L = ['当前偏好（版本 v' + d.version + '）：' + JSON.stringify(d.preferences)];
+      if (d.snooze_until && Object.keys(d.snooze_until).length) {
+        for (const [k, t] of Object.entries(d.snooze_until)) {
+          if (t > Date.now()) L.push('稍后：' + k + ' 至 ' + new Date(t).toISOString());
+        }
+      }
+      L.push('最近反馈：' + (d.feedback.length ? d.feedback.slice(0, 5).map((f) => f.action + (f.key ? '(' + f.key + ')' : '')).join('、') : '无'));
+      L.push('历史版本：' + d.history.slice(0, 8).map((h) => 'v' + h.version).join(' ← '));
+      prefOut.textContent = L.join(NLJ3);
+      const sel = document.getElementById('prefRollbackVer');
+      if (sel) sel.innerHTML = d.history.map((h) => '<option value="' + h.version + '">v' + h.version + '（' + (h.reason || '') + '）</option>').join('');
+    } catch (_) {}
+  }
+  async function prefAct(body) {
+    try {
+      await fetch('/api/preferences', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      refreshPrefs(); refresh();
+    } catch (_) {}
+  }
+  const pOff = document.getElementById('btnPrefOff');
+  const pSnooze = document.getElementById('btnPrefSnooze');
+  const pReset = document.getElementById('btnPrefReset');
+  const pRollback = document.getElementById('btnPrefRollback');
+  const pClear = document.getElementById('btnPrefClear');
+  if (pOff) pOff.addEventListener('click', () => prefAct({ action: 'set', key: 'retake_prompt', value: false, reason: '这次不用提醒' }));
+  if (pSnooze) pSnooze.addEventListener('click', () => prefAct({ action: 'snooze', key: 'retake_prompt', ms: 60000 }));
+  if (pReset) pReset.addEventListener('click', () => prefAct({ action: 'reset' }));
+  if (pRollback) pRollback.addEventListener('click', () => {
+    const sel = document.getElementById('prefRollbackVer');
+    if (sel && sel.value) prefAct({ action: 'rollback', version: Number(sel.value) });
+  });
+  if (pClear) pClear.addEventListener('click', () => prefAct({ action: 'clear_feedback' }));
+  refreshPrefs();
+})();
+
+/* ---------- 第 10 周：多源状态页 ---------- */
+(function initSources() {
+  const grid = document.getElementById('sourcesGrid');
+  if (!grid) return;
+  const CN = { imu: '惯性（IMU）', gnss: '定位（GNSS）', network: '网络', vision: '视觉' };
+  const STATE_CN = { not_attempted: '未尝试', fresh: '成功（新鲜）', stale: '陈旧（保留旧值）', no_fix: '无有效解', failed: '失败' };
+  const STATE_CLS = { not_attempted: 'st-none', fresh: 'st-ok', stale: 'st-stale', no_fix: 'st-warn', failed: 'st-err' };
+
+  function fmtAge(ms) {
+    if (ms == null) return '—';
+    if (ms < 1000) return ms + ' ms';
+    if (ms < 60000) return (ms / 1000).toFixed(1) + ' s';
+    return (ms / 60000).toFixed(1) + ' min';
+  }
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/sources')).json();
+      grid.innerHTML = Object.values(d.sources || {}).map((s) => {
+        const val = s.last_value ? JSON.stringify(s.last_value) : '（无有效值，不补造）';
+        return '<div class="source-card ' + (STATE_CLS[s.state] || '') + '">' +
+          '<div class="src-head"><b>' + (CN[s.source] || s.source) + '</b><span class="src-state">' + (STATE_CN[s.state] || s.state) + '</span></div>' +
+          '<div class="src-kv">数据年龄：' + fmtAge(s.age_ms) + '（新鲜阈值 ' + fmtAge(s.fresh_ms) + '）</div>' +
+          '<div class="src-kv">观测时间：' + (s.observed_at ? new Date(s.observed_at).toISOString() : '—') + '</div>' +
+          '<div class="src-kv">最后有效值：' + val + '</div>' +
+          (s.last_observed_at ? '<div class="src-kv">最后有效观测：' + new Date(s.last_observed_at).toISOString() + '</div>' : '') +
+          (s.error ? '<div class="src-kv">错误：' + s.error + '</div>' : '') +
+          (s.note ? '<div class="src-note">' + s.note + '</div>' : '') +
+          '<div class="src-kv">来源：' + s.source_kind + ' · 尝试 ' + s.attempts + ' 次 · 补传 ' + s.backfill_count + ' 条</div>' +
+          '</div>';
+      }).join('');
+    } catch (_) {}
+  }
+  refresh();
+  setInterval(refresh, 2000);
+
+  /* 第 11 周：三层上下文对照（观测 → 派生状态 → 交互决策） */
+  const ctxOut = document.getElementById('contextOut');
+  if (ctxOut) {
+    const NLJ2 = String.fromCharCode(10);
+    async function refreshCtx() {
+      try {
+        const d = await (await fetch('/api/context')).json();
+        const L = ['规则版本=' + d.rules_version + '  时间窗=' + d.decision.window_ms + 'ms', '',
+          '【交互决策】' + d.decision.summary];
+        if (d.decision.questions && d.decision.questions.length) {
+          L.push(''); L.push('待确认追问：');
+          for (const q of d.decision.questions) L.push('  · ' + q);
+        }
+        L.push(''); L.push('【派生状态】（basis: observation=观测推断 / model=模型推断）');
+        for (const [k, v] of Object.entries(d.derived || {})) {
+          L.push('  ' + k + '=' + JSON.stringify(v.value) + '  basis=' + v.basis + (v.stale ? '  [陈旧]' : '') + (v.no_fix ? '  [no_fix]' : '') + '  规则=' + v.rule);
+        }
+        L.push(''); L.push('【原始观测】');
+        for (const [k, v] of Object.entries(d.observations || {})) {
+          L.push('  ' + k + ': ' + v.state + (v.age_ms != null ? '  年龄=' + v.age_ms + 'ms' : '') + '  来源=' + v.source_kind + (v.in_window ? '' : '  [超窗]'));
+        }
+        ctxOut.textContent = L.join(NLJ2);
+      } catch (_) {}
+    }
+    refreshCtx();
+    setInterval(refreshCtx, 3000);
+  }
+})();
+
+/* ---------- 第 13 周：能力与运行位置页 ---------- */
+(function initCaps() {
+  const grid = document.getElementById('capsGrid');
+  const tag = document.getElementById('capOfflineTag');
+  if (!grid) return;
+  const LOC_CN = { device: '设备端', edge: '近端边缘', server: '服务器' };
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/capabilities')).json();
+      if (tag) tag.textContent = d.simulatedOffline ? '⚠ 模拟断外网中' : '联网正常';
+      grid.innerHTML = (d.capabilities || []).map((c) =>
+        '<div class="source-card ' + (c.available ? 'st-ok' : 'st-err') + '">' +
+        '<div class="src-head"><b>' + c.desc + '</b><span class="src-state">' + (c.available ? '可用' : '不可用') + '</span></div>' +
+        '<div class="src-kv">位置：' + (LOC_CN[c.location] || c.location) + (c.network ? ' · 依赖外网' : ' · 离线可用') + '</div>' +
+        '<div class="src-kv">验证：' + (c.verified ? '已验证' : '待补验') + '</div>' +
+        '<div class="src-note">' + (c.note || '') + '</div></div>'
+      ).join('');
+      const inf = await (await fetch('/api/device-inference')).json();
+      const out = document.getElementById('inferOut');
+      if (out) out.textContent = (inf.records || []).map((r) =>
+        r.id + ' · ' + r.device + ' · ' + r.model + ' · ' + (LOC_CN[r.location] || r.location) +
+        ' · label=' + r.label + ' score=' + r.score + ' · ' + r.latency_ms + 'ms · verified=' + r.verified + '\n  ' + r.note
+      ).join('\n') || '暂无记录。';
+    } catch (_) {}
+  }
+  const off = document.getElementById('btnSimOffline');
+  const on = document.getElementById('btnSimOnline');
+  if (off) off.addEventListener('click', async () => { await fetch('/api/capabilities/simulate-offline', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"offline":true}' }); refresh(); });
+  if (on) on.addEventListener('click', async () => { await fetch('/api/capabilities/simulate-offline', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"offline":false}' }); refresh(); });
+  refresh();
+  setInterval(refresh, 4000);
+})();
+
+/* ---------- 第 14 周：离线与补传页 ---------- */
+(function initOutbox() {
+  const list = document.getElementById('outboxList');
+  const counts = document.getElementById('outboxCounts');
+  const tag = document.getElementById('linkTag');
+  if (!list) return;
+  const ST_CN = { pending: '待发送（本地已存，远端未收）', received: '已接收', failed: '失败' };
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/outbox')).json();
+      if (tag) tag.textContent = d.online ? '在线' : '⚠ 离线（本地记录中）';
+      if (counts) counts.innerHTML = '<span class="tag">待发送 ' + d.counts.pending + '</span><span class="tag">已接收 ' + d.counts.received +
+        '</span><span class="tag">失败 ' + d.counts.failed + '</span>' + (d.overflow_count ? '<span class="tag">队列满拒绝 ' + d.overflow_count + '</span>' : '');
+      list.innerHTML = (d.items || []).map((it) =>
+        '<div class="snap-item">' + it.id + ' · ' + (ST_CN[it.state] || it.state) +
+        ' · 观测 ' + new Date(it.observed_at).toISOString() +
+        (it.sent_at ? ' · 补传 ' + new Date(it.sent_at).toISOString() : '') +
+        (it.error ? ' · ' + it.error : '') +
+        (it.state === 'failed' ? ' <button data-retry="' + it.id + '">重试</button>' : '') + '</div>'
+      ).join('') || '<div class="empty">队列为空。</div>';
+      for (const b of list.querySelectorAll('button[data-retry]')) {
+        b.addEventListener('click', async () => {
+          await fetch('/api/outbox/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: b.dataset.retry }) });
+          refresh();
+        });
+      }
+    } catch (_) {}
+  }
+  async function link(online) {
+    await fetch('/api/link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ online }) });
+    refresh();
+  }
+  const off = document.getElementById('btnLinkOff');
+  const on = document.getElementById('btnLinkOn');
+  const add = document.getElementById('btnOutboxAdd');
+  const clr = document.getElementById('btnOutboxClear');
+  if (off) off.addEventListener('click', () => link(false));
+  if (on) on.addEventListener('click', () => link(true));
+  if (add) add.addEventListener('click', async () => {
+    await fetch('/api/outbox', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ observed_at: Date.now(), fields: { note: '手动本地保存（页面操作）' } }) });
+    refresh();
+  });
+  if (clr) clr.addEventListener('click', async () => {
+    await fetch('/api/outbox/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    refresh();
+  });
+  refresh();
+  setInterval(refresh, 2500);
+})();
+
+/* ---------- 第 16 周：测试与指标页 ---------- */
+(function initMetrics() {
+  const out = document.getElementById('metricsOut');
+  if (!out) return;
+  const NLJ = String.fromCharCode(10);
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/metrics')).json();
+      const L = [];
+      L.push('生成时间：' + new Date(d.generated_at).toISOString());
+      L.push('');
+      L.push('【任务】请求 ' + d.task.total_requests + ' 条，终态 ' + d.task.terminal +
+        '（完成 ' + d.task.completed + ' / 超时 ' + d.task.timeout + ' / 过期 ' + d.task.expired +
+        ' / 取消 ' + d.task.cancelled + ' / 失败 ' + d.task.failed + '）');
+      L.push('任务完成率：' + (d.task.completion_rate_pct == null ? '—（无终态样本）' : d.task.completion_rate_pct + '%') +
+        '   口径：' + d.task.completion_denominator);
+      L.push('受理（created→dispatched）p50/p90：' + fmtMs(d.task.accepted_ms) + '   口径：' + d.task.accepted_definition);
+      L.push('设备反馈（created→acked/completed）p50/p90：' + fmtMs(d.task.device_feedback_ms) + '   口径：' + d.task.device_feedback_definition);
+      L.push('端到端完成 p50/p90：' + fmtMs(d.task.end_to_end_ms) + '   口径：' + d.task.end_to_end_definition);
+      L.push('');
+      L.push('【提醒】创建 ' + d.prompts.prompts_created + ' 次，抑制 ' + d.prompts.prompts_suppressed + ' 次，抑制比 ' +
+        (d.prompts.suppression_ratio_pct == null ? '—' : d.prompts.suppression_ratio_pct + '%') +
+        '；已回应 ' + d.prompts.responded + '，忽略 ' + d.prompts.ignored);
+      L.push('【恢复】' + (d.recovery.available ? ('最近一轮 ' + d.recovery.recovery_success_pct + '%（' + d.recovery.cases.length + ' 个恢复类用例）') : d.recovery.note));
+      if (d.outbox) L.push('【发件箱】待发送 ' + d.outbox.pending + ' / 已接收 ' + d.outbox.received + ' / 失败 ' + d.outbox.failed + ' / 队列满拒绝 ' + d.outbox.overflow);
+      L.push('');
+      L.push('说明：' + d.notes.join(' '));
+      out.textContent = L.join(NLJ);
+    } catch (err) { out.textContent = '加载失败：' + err; }
+  }
+  function fmtMs(m) {
+    if (!m || !m.n) return '—（无样本）';
+    return m.p50 + 'ms / ' + m.p90 + 'ms（n=' + m.n + '）';
+  }
+
+  const btn = document.getElementById('btnCompare');
+  const cmpOut = document.getElementById('cmpOut');
+  if (btn) btn.addEventListener('click', async () => {
+    const r1 = document.getElementById('cmpR1').value || 1;
+    const r2 = document.getElementById('cmpR2').value || 2;
+    try {
+      const d = await (await fetch('/api/tests/compare?r1=' + r1 + '&r2=' + r2)).json();
+      if (!d.ok) { cmpOut.textContent = '对照不可用：' + (d.error || ''); return; }
+      const L = ['第 ' + r1 + ' 轮 ' + d.round1.run_id + '（' + d.round1.summary.passed + '/' + d.round1.summary.total + '） vs 第 ' + r2 + ' 轮 ' + d.round2.run_id + '（' + d.round2.summary.passed + '/' + d.round2.summary.total + '）', ''];
+      for (const r of d.rows) {
+        L.push(r.case + '：第1轮=' + (r.round1 ? (r.round1.pass ? '✓' : (r.round1.skip ? '○' : '✗')) : '无') +
+          '  第2轮=' + (r.round2 ? (r.round2.pass ? '✓' : (r.round2.skip ? '○' : '✗')) : '无') + '  → ' + r.changed);
+      }
+      L.push(''); L.push(d.note);
+      cmpOut.textContent = L.join(NLJ);
+    } catch (err) { cmpOut.textContent = '请求失败：' + err; }
+  });
+
+  const utBtn = document.getElementById('btnUserTest');
+  const utOut = document.getElementById('utOut');
+  async function refreshUserTests() {
+    if (!utOut) return;
+    try {
+      const d = await (await fetch('/api/user-tests')).json();
+      const L = ['记录 ' + d.count + ' 条；' + d.summary.sample_note];
+      if (d.count) L.push('成功 ' + d.summary.success + ' / 部分 ' + d.summary.partial + ' / 失败 ' + d.summary.failure + '，成功率 ' + d.summary.success_rate_pct + '%');
+      for (const r of (d.records || []).slice(0, 10)) {
+        L.push('· ' + r.participant_code + '（' + r.cohort + '）' + r.task + ' → ' + r.result +
+          (r.duration_ms != null ? ' · ' + r.duration_ms + 'ms' : '') + (r.note ? ' · ' + r.note : ''));
+      }
+      utOut.textContent = L.join(NLJ);
+    } catch (_) {}
+  }
+  if (utBtn) utBtn.addEventListener('click', async () => {
+    const body = {
+      participant_code: (document.getElementById('utCode').value || '').trim(),
+      cohort: document.getElementById('utCohort').value,
+      task: (document.getElementById('utTask').value || '').trim(),
+      result: document.getElementById('utResult').value,
+      duration_ms: Number(document.getElementById('utMs').value) || null,
+      help_count: Number(document.getElementById('utHelp').value) || 0,
+      understood: document.getElementById('utUnderstood').checked,
+      recovered: document.getElementById('utRecovered').checked,
+      note: (document.getElementById('utNote').value || '').trim(),
+      version: 'course-w16',
+    };
+    try {
+      const d = await (await fetch('/api/user-tests', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+      if (!d.ok) { utOut.textContent = '登记失败：' + (d.error || ''); return; }
+      refreshUserTests();
+    } catch (err) { utOut.textContent = '请求失败：' + err; }
+  });
+
+  refresh();
+  refreshUserTests();
+  setInterval(refresh, 5000);
+})();
+
+/* ---------- 第 18 周：现场验收清单 ---------- */
+(function initAcceptance() {
+  const btn = document.getElementById('btnAcceptance');
+  const out = document.getElementById('acceptanceOut');
+  if (!btn || !out) return;
+  const NLJ = String.fromCharCode(10);
+  btn.addEventListener('click', async () => {
+    out.textContent = '生成中…';
+    try {
+      const d = await (await fetch('/api/acceptance')).json();
+      const L = [];
+      L.push('版本 ' + d.version + ' · 生成于 ' + new Date(d.at).toISOString());
+      L.push('运行：Node ' + d.build.node + ' · 已运行 ' + d.build.uptime_s + 's · 期望设备 ' + (d.build.expected_device_id || '未设'));
+      L.push('设备：' + (d.runtime.connected ? (d.runtime.device_id + '（' + d.runtime.transport + '）') : '未连接真实开发板') +
+        ' · 下行 ' + (d.runtime.downlink || '不可用') + (d.runtime.report_paused ? ' · 周期上报已暂停' : ''));
+      L.push('');
+      L.push('测试：已记录 ' + d.tests.recorded_runs + ' 轮' + (d.tests.latest ? ('，最近第 ' + d.tests.latest.round + ' 轮 ' + d.tests.latest.summary.passed + '/' + d.tests.latest.summary.total) : ''));
+      L.push('任务完成率：' + (d.metrics.task.completion_rate_pct == null ? '—' : d.metrics.task.completion_rate_pct + '%') +
+        ' · 设备反馈 p50 ' + (d.metrics.task.device_feedback_ms.p50 == null ? '—' : d.metrics.task.device_feedback_ms.p50 + 'ms'));
+      L.push('恢复成功率：' + (d.metrics.recovery.available ? d.metrics.recovery.recovery_success_pct + '%（counted=' + d.metrics.recovery.counted + ', skipped=' + d.metrics.recovery.skipped + '）' : d.metrics.recovery.note));
+      L.push('');
+      L.push('已验证能力：' + d.capabilities.verified.join('、'));
+      L.push('待补验能力：');
+      for (const c of d.capabilities.pending) L.push('  · ' + c.name + '：' + c.note);
+      L.push('');
+      L.push('迁移件：' + d.migration.module + '（' + d.migration.scenario_proof + '，自检 ' + d.migration.self_test_cases + ' 项）');
+      L.push('');
+      L.push('未完成项：');
+      for (const it of d.pending_items) L.push('  · ' + it);
+      L.push('');
+      L.push(d.disclaimer);
+      out.textContent = L.join(NLJ);
+    } catch (err) { out.textContent = '生成失败：' + err; }
+  });
+})();

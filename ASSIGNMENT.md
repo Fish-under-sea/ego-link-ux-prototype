@@ -594,3 +594,37 @@ node test/help-test.js        # 26 项  第 3 周教学求助闭环（状态不�
 > 帧间隔中位数 108ms 已接近 100ms 目标周期，说明每帧开销很小。
 > 开 keep-alive 或批量上报的收益因此十分有限（估计 +10% 量级），
 > 不值得为此改动固件，故未实施。
+
+---
+
+## 12. 第 5—18 周交付物对照（后续周期增量）
+
+> 第 1—4 周见第 0 节对照表与 §1—§11；本节只列后续周期新增内容。
+> 每周均有独立提交（`feat(wNN): …`）与可重复执行的自检脚本，明细见
+> [`docs/report-合并测试报告.md`](docs/report-合并测试报告.md)。
+
+| 周 | 周任务卡要求 | 本项目交付物 / 证据 | 自检 |
+|---|---|---|---|
+| 5 | 按键说话 → 识别 → 复用前周任务 → 语音播报；无声/失败/超时反馈 | `voice_assistant.js`；页面「语音助手」四阶段；`/api/voice/ask`、`/api/voice/transcript`、`/api/voice/tts`；服务端适配槽密钥只留环境变量 | `test/voice-test.js` 8/8 |
+| 6 | 有限多轮澄清、任务取消、迟到结果隔离、request_id 时序 | `nl_assistant.js` 会话；`/api/voice/task`、`/api/voice/stop`、`/api/task-log`；迟到观测只留档不复活 | `test/task-control-test.js` 13/13 |
+| 7 | 按需取图、采集时间、四态、最少保留 | `server.js` 快照请求表；`/api/snapshot*`；启发式可用性预检（标注非模型）；回放强制 `replay` | `test/snapshot-test.js` 11/11 |
+| 8 | 真实模型推理、标签/分数/拒识、人工纠正 | `vision_assistant.js`；保底任务画面可用性/遮挡；`score_type=raw_unclibrated`；纠正保留原结果 | `test/vision-test.js` 8/8 |
+| 9 | 视觉事件触发主动询问、确认/忽略、首轮完整测试 | `prompt_manager.js`；`/api/prompts`；`/api/test-run` 记录 T 用例 | `test/proactive-test.js` 10/10 |
+| 10 | 多源独立状态、数据年龄、no_fix 不等于故障、补传按原时间 | `source_tracker.js`；`/api/sources`、`/api/source-event`；五态与 `backfill` 标记 | `test/multisource-test.js` 9/9 |
+| 11 | 观测/派生/决策三层、规则时间窗、已知事实＋待确认 | `context_engine.js`；`/api/context`；遮挡不解释为危险 | `test/context-test.js` 9/9 |
+| 12 | 确认/纠正/忽略/稍后/恢复默认、偏好版本回退 | `preference_store.js`；`/api/preferences*`；前后对照计数 | `test/preference-test.js` 11/11 |
+| 13 | 运行位置清单、目标端接入、本地/联网能力路由 | `capability_router.js`；`/api/capabilities*`、`/api/device-inference`；断网降级 | `test/capability-test.js` 10/10 |
+| 14 | 在线/待发送/已接收/失败、原时间补传、队列满 | `outbox.js`；`/api/link`、`/api/outbox*`；补传落盘 `backfill` | `test/offline-test.js` 10/10 |
+| 15 | 事件去重、命令有效期、取消优先级、乱序处理 | `event_store.js`；`/api/event`、`/api/events`；未送达请求 `expired` 收尾 | `test/dedup-test.js` 9/9 |
+| 16 | 第二轮任务测试、与第 9 周对照、指标计算 | `ux_metrics.js`；`/api/metrics`、`/api/tests/compare`、`/api/user-tests`（T12 缺字段拒绝） | `test/ux-test.js` 15/15 |
+| 17 | 证据驱动的改进、个人项目迁移、回归 | 指标口径修正（受理/设备反馈拆分、skip 不计分母）；`migration/confirm-cancel.js` | `test/migration-test.js` 8/8 |
+| 18 | 现场验收、成果归档、联合复盘 | `/api/acceptance` 清单；`docs/week18-acceptance.md`；`docs/report-合并测试报告.md` | 全量 16 脚本 / 180 项 |
+
+### 12.1 待补验清单（不在提交中冒充通过）
+
+1. 板端 `snap_once`（按需快照）与 `stop_collect`（执行中取消）固件支持；
+2. 真实视觉基线、LLM、ASR、TTS 授权服务实测（当前适配槽 + mock 验证降级路径）；
+3. 目标端（ESP-DL 等）运行包实物验收（`/api/device-inference` 目前 `verified=false`）；
+4. 真人同伴任务测试（T12）及现场小修改（未组织即不显示成功率）；
+5. 真实断网/恢复（非注入）与真板指标重测；
+6. 板载麦克风录音（当前语音输入在浏览器近端）。
