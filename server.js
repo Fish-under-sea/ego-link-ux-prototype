@@ -373,6 +373,13 @@ function cancelCollectRequest(request_id, reason) {
   r.cancelled_at = Date.now();
   r.cancel_reason = reason || 'user-stop';
   r.note = '用户已停止本任务。设备若仍回传结果，将作为迟到观测隔离（数据留档，不改写本请求）。';
+  // 第 15 周：取消优先 —— 把队列里尚未取走的同一请求命令移除，
+  // 板端即使现在上线也取不到已取消的任务（过期/取消命令不再执行）。
+  for (let i = cmdQueue.length - 1; i >= 0; i--) {
+    if (cmdQueue[i].obj && cmdQueue[i].obj.request_id === request_id && cmdQueue[i].obj.cmd !== 'stop_collect') {
+      cmdQueue.splice(i, 1);
+    }
+  }
   // 尽力通知板端停止（固件支持 stop_collect 时生效；不支持则靠服务端隔离）
   const sent = sendCommand({ cmd: 'stop_collect', request_id }, r.device_id);
   r.stop_cmd_sent = sent;
@@ -393,12 +400,13 @@ function cancelCollectRequest(request_id, reason) {
 /* 因此不会重复执行。板子拔掉 USB 后，闭环仍能完整跑通。                  */
 /* ------------------------------------------------------------------ */
 const CMD_QUEUE_MAX = 20;
-const CMD_TTL_MS = 15000;      // 超过 15s 没被取走就作废，避免陈旧命令突然执行
+const CMD_TTL_MS = 15000;      // 超过 15s 没被取走就作废，避免陈旧命令突然执行（第 15 周可配 cmdTtlMs）
+const cmdTtlMs = () => config.cmdTtlMs || CMD_TTL_MS;
 const cmdQueue = [];           // { id, obj, device, queued_at, ttl }
 let cmdSeq = 0;
 
 function queueCommand(obj, device) {
-  const item = { id: ++cmdSeq, obj, device: device || null, queued_at: Date.now(), ttl: CMD_TTL_MS };
+  const item = { id: ++cmdSeq, obj, device: device || null, queued_at: Date.now(), ttl: cmdTtlMs() };
   cmdQueue.push(item);
   while (cmdQueue.length > CMD_QUEUE_MAX) cmdQueue.shift();
   return item;
@@ -406,7 +414,43 @@ function queueCommand(obj, device) {
 
 function dropExpiredCommands() {
   const now = Date.now();
-  while (cmdQueue.length && now - cmdQueue[0].queued_at > cmdQueue[0].ttl) cmdQueue.shift();
+  while (cmdQueue.length && now - cmdQueue[0].queued_at > cmdQueue[0].ttl) {
+    const item = cmdQueue.shift();
+    // 第 15 周：过期控制任务作废且不执行；对应采集请求如实标 expired（不复活）
+    const rid = item.obj && item.obj.request_id;
+    if (rid && item.obj.cmd === 'collect_once') {
+      const r = REQUESTS.get(rid);
+      if (r && ['submitted', 'dispatched'].includes(r.status)) {
+        if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+        r.status = 'expired';
+        r.expired_at = now;
+        r.note = '命令在有效期内未被设备取走，已作废（不会在设备上线后突然执行）。过期≠硬件故障。';
+        taskLog('request_expired', { request_id: rid, ttl_ms: item.ttl });
+        pushRequest(r);
+        if (onRequestFinalHook) onRequestFinalHook(rid, 'expired');
+      }
+    }
+  }
+}
+
+/** 第 15 周：未送达请求的过期判定（即使设备从不轮询也要如实收尾） */
+function expireUndeliveredRequests() {
+  const now = Date.now();
+  for (const r of REQUESTS.values()) {
+    if (!['submitted', 'dispatched'].includes(r.status)) continue;
+    if (r.simulated) continue;
+    const age = now - (r.dispatched_at || r.created_at);
+    const neverDelivered = !r.acked_at && !r.observation;
+    if (neverDelivered && age > cmdTtlMs()) {
+      if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+      r.status = 'expired';
+      r.expired_at = now;
+      r.note = '命令在有效期内未被设备取走（' + Math.round(age / 1000) + 's），已作废。过期≠硬件故障，也不代表旧值有效。';
+      taskLog('request_expired', { request_id: r.request_id, ttl_ms: cmdTtlMs() });
+      pushRequest(r);
+      if (onRequestFinalHook) onRequestFinalHook(r.request_id, 'expired');
+    }
+  }
 }
 
 /* 板端来取命令：返回一条匹配本设备的命令，没有则 null */
@@ -1351,8 +1395,11 @@ function handleLine(line, source) {
   if (meta.mac) state.deviceMac = String(meta.mac);
   // 本组身份校验：未配置期望标识 -> 视为通过；配置后必须与上报 device 完全一致
   state.deviceVerified = !config.expectedDeviceId || state.deviceId === config.expectedDeviceId;
-  if (typeof meta.ts === 'number') { state.boardTs = meta.ts; state.boardIso = meta.iso || null; }
-  if (typeof meta.seq === 'number') state.seq = meta.seq;
+  // 第 15 周：乱序保护 —— 板端 seq 倒退的旧帧不覆盖新状态。
+  // 数据仍落盘为历史记录（带 out_of_order 标记），但实时状态/字段只前进不后退。
+  const outOfOrder = typeof meta.seq === 'number' && typeof state.seq === 'number' && meta.seq < state.seq;
+  if (typeof meta.ts === 'number' && !outOfOrder) { state.boardTs = meta.ts; state.boardIso = meta.iso || null; }
+  if (typeof meta.seq === 'number' && !outOfOrder) state.seq = meta.seq;
 
   // 双通道去重：同一帧的串口副本与 WiFi 副本 (device, seq) 相同，只认第一份。
   // 必须在任何副作用（状态更新 / 原始日志 / 落盘 / WebSocket 推送）之前返回。
@@ -1369,7 +1416,9 @@ function handleLine(line, source) {
   // 展示字段：去掉元数据（ts/seq/device/mac/iso 不画成传感器卡片）
   const disp = Object.assign({}, numbers, others);
   for (const k of [...META_KEYS, ...META_NUMERIC_KEYS]) delete disp[k];
-  state.fields = disp;
+  if (!outOfOrder) {
+    state.fields = disp;
+  }
   pushRaw(trimmed, true);
 
   // 远程采集：帧里带 request_id 即本次请求的「新观测」（数据本身照常落盘）
@@ -1378,12 +1427,18 @@ function handleLine(line, source) {
   }
 
   // 第 10 周：补传标记（backfill=true）——按原观测时间记为历史，不刷新当前状态
+  // 第 15 周：乱序帧同样不刷新当前状态（但它仍是历史记录）
   const backfill = others.backfill === true || others.backfill === 1 || others.backfill === 'true';
-  sourceTracker.onImuFrame({ boardTs: state.boardTs, recvTs, fields: disp, backfill });
+  if (!outOfOrder) {
+    sourceTracker.onImuFrame({ boardTs: state.boardTs, recvTs, fields: disp, backfill });
+  }
 
   // 持久化：一帧真实观测 -> 一条记录（含板端时间与服务端接收时间，用于时间核对）
   storageSeq++;
-  const skew = (state.boardTs != null) ? (state.boardTs - recvTs) : null;
+  // 记录使用【本帧自己的】板端时间：乱序/补传帧也必须保留其原观测时刻
+  const recBoardTs = typeof meta.ts === 'number' ? meta.ts : state.boardTs;
+  const recBoardIso = meta.iso || (recBoardTs != null ? new Date(recBoardTs).toISOString() : state.boardIso);
+  const skew = (recBoardTs != null) ? (recBoardTs - recvTs) : null;
   const record = {
     seq: storageSeq,
     recv_ts: recvTs,
@@ -1392,11 +1447,12 @@ function handleLine(line, source) {
     device_mac: state.deviceMac,
     transport,
     src_ip: (source && source.ip) || (state.wifiSource && state.wifiSource.ip) || null,
-    board_ts: state.boardTs,
-    board_iso: state.boardIso,
+    board_ts: recBoardTs,
+    board_iso: recBoardIso,
     skew_ms: skew,
     fields: disp,
-    backfill: backfill || undefined,   // 第 10 周：补传观测留痕（原观测时间解释）
+    backfill: backfill || undefined,          // 第 10 周：补传观测留痕（原观测时间解释）
+    out_of_order: outOfOrder || undefined,    // 第 15 周：乱序旧帧仍留档，但不覆盖当前状态
   };
   appendRecord(record);
 
@@ -1660,6 +1716,9 @@ const capabilityRouter = require('./capability_router')({ config, state, taskLog
 
 // 第 14 周：离线告知与恢复补传（发件箱四态；补传保留原时间）
 const outbox = require('./outbox')({ config, appendRecord, sourceTracker, taskLog, broadcast, state });
+
+// 第 15 周：事件去重（device+event_id 窗口内只处理一次；重复计数留痕）
+const eventStore = require('./event_store')({ config, taskLog, broadcast });
 
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
 const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast, preferenceStore });
@@ -2178,6 +2237,19 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
   }
 
+  // ---- 第 15 周：重复/迟到/过期任务治理 ----
+  // 事件入口：同一 (device, event_id) 在去重窗口内只处理一次
+  if (p === '/api/event' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = eventStore.ingest(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  if (p === '/api/events' && req.method === 'GET') {
+    return json(res, 200, eventStore.list(url.searchParams.get('device') || null));
+  }
+
   // ---- 第 14 周：离线与补传 ----
   // 链路状态（课堂可控注入，明确标注模拟；真实断网在实物验证）
   if (p === '/api/link' && req.method === 'GET') {
@@ -2501,6 +2573,7 @@ wss.on('connection', (ws) => {
 let lastDownlinkKind = null;
 setInterval(() => {
   sourceTracker.tick();   // 第 10 周：各源新鲜度重算（fresh 超龄 → stale）
+  expireUndeliveredRequests();   // 第 15 周：未送达请求按命令有效期收尾（expired）
   const kind = (port && port.isOpen) ? 'serial' : (wifiDownlinkActive() ? 'wifi' : null);
   if (kind !== lastDownlinkKind) {
     lastDownlinkKind = kind;
