@@ -51,6 +51,7 @@
     <a href="#prompts" class="pagetab" data-page="prompts">主动询问<span id="promptBadge" class="tab-badge hidden"></span></a>
     <a href="#sources" class="pagetab" data-page="sources">多源状态</a>
     <a href="#caps"    class="pagetab" data-page="caps">能力与位置</a>
+    <a href="#outbox"  class="pagetab" data-page="outbox">离线与补传</a>
   </nav>
 
   <main class="pages">
@@ -449,6 +450,26 @@
         <div id="capsGrid" class="sources-grid"><div class="empty">加载中…</div></div>
         <h3 style="margin-top:16px">目标端推理接入记录</h3>
         <pre id="inferOut" class="nl-out">暂无记录。板端/近端经 /api/device-inference 上报；实物验收前 verified=false。</pre>
+      </div>
+    </section>
+    <!-- ==================== ⑩ 离线与补传（第 14 周功能） ==================== -->
+    <section class="page" data-page="outbox">
+      <div class="card">
+        <h2>离线告知与恢复补传（第 14 周）</h2>
+        <p class="muted">四态可见：<b>在线 / 待发送 / 已接收 / 失败</b>。离线时操作在本地记录（远端未收，绝不显示已收）；
+        恢复后自动补传，<b>保留原观测时间</b>并另记补传时间；补传是历史记录，不冒充实时。
+        队列满如实拒绝告警，不静默丢弃；失败受控重试（自动最多 3 次 + 手动）。</p>
+        <div class="nl-row">
+          <button id="btnLinkOff" type="button">模拟断网</button>
+          <button id="btnLinkOn" type="button">恢复联网</button>
+          <span id="linkTag" class="tag">在线</span>
+          <button id="btnOutboxAdd" type="button">本地保存一条观测</button>
+          <button id="btnOutboxClear" type="button">清空已处理条目</button>
+        </div>
+        <div id="outboxCounts" class="nl-row"></div>
+        <div id="outboxList" class="snap-list"><div class="empty">队列为空。</div></div>
+        <p class="hint">链路状态为课堂可控注入（标注模拟）；真实板端缓存/断网由端侧课协同，在实物上补验。
+        控制命令有效期与取消优先级见第 15 周。</p>
       </div>
     </section>
     <section class="page" data-page="records">

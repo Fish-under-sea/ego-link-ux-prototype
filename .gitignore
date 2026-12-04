@@ -83,4 +83,5 @@ test/.multisource-test-config.json
 test/.context-test-config.json
 test/.preference-test-config.json
 test/.capability-test-config.json
+test/.offline-test-config.json
 data/snapshots/

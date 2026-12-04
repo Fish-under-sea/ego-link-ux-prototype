@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources', 'caps'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources', 'caps', 'outbox'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -2038,4 +2038,56 @@ connect();
   if (on) on.addEventListener('click', async () => { await fetch('/api/capabilities/simulate-offline', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"offline":false}' }); refresh(); });
   refresh();
   setInterval(refresh, 4000);
+})();
+
+/* ---------- 第 14 周：离线与补传页 ---------- */
+(function initOutbox() {
+  const list = document.getElementById('outboxList');
+  const counts = document.getElementById('outboxCounts');
+  const tag = document.getElementById('linkTag');
+  if (!list) return;
+  const ST_CN = { pending: '待发送（本地已存，远端未收）', received: '已接收', failed: '失败' };
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/outbox')).json();
+      if (tag) tag.textContent = d.online ? '在线' : '⚠ 离线（本地记录中）';
+      if (counts) counts.innerHTML = '<span class="tag">待发送 ' + d.counts.pending + '</span><span class="tag">已接收 ' + d.counts.received +
+        '</span><span class="tag">失败 ' + d.counts.failed + '</span>' + (d.overflow_count ? '<span class="tag">队列满拒绝 ' + d.overflow_count + '</span>' : '');
+      list.innerHTML = (d.items || []).map((it) =>
+        '<div class="snap-item">' + it.id + ' · ' + (ST_CN[it.state] || it.state) +
+        ' · 观测 ' + new Date(it.observed_at).toISOString() +
+        (it.sent_at ? ' · 补传 ' + new Date(it.sent_at).toISOString() : '') +
+        (it.error ? ' · ' + it.error : '') +
+        (it.state === 'failed' ? ' <button data-retry="' + it.id + '">重试</button>' : '') + '</div>'
+      ).join('') || '<div class="empty">队列为空。</div>';
+      for (const b of list.querySelectorAll('button[data-retry]')) {
+        b.addEventListener('click', async () => {
+          await fetch('/api/outbox/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: b.dataset.retry }) });
+          refresh();
+        });
+      }
+    } catch (_) {}
+  }
+  async function link(online) {
+    await fetch('/api/link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ online }) });
+    refresh();
+  }
+  const off = document.getElementById('btnLinkOff');
+  const on = document.getElementById('btnLinkOn');
+  const add = document.getElementById('btnOutboxAdd');
+  const clr = document.getElementById('btnOutboxClear');
+  if (off) off.addEventListener('click', () => link(false));
+  if (on) on.addEventListener('click', () => link(true));
+  if (add) add.addEventListener('click', async () => {
+    await fetch('/api/outbox', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ observed_at: Date.now(), fields: { note: '手动本地保存（页面操作）' } }) });
+    refresh();
+  });
+  if (clr) clr.addEventListener('click', async () => {
+    await fetch('/api/outbox/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    refresh();
+  });
+  refresh();
+  setInterval(refresh, 2500);
 })();

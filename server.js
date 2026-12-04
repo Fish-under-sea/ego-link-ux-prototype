@@ -1658,6 +1658,9 @@ const preferenceStore = require('./preference_store')({ config, taskLog, broadca
 // 第 13 周：能力路由与运行位置清单（设备端/近端边缘/服务器；断网降级）
 const capabilityRouter = require('./capability_router')({ config, state, taskLog, broadcast });
 
+// 第 14 周：离线告知与恢复补传（发件箱四态；补传保留原时间）
+const outbox = require('./outbox')({ config, appendRecord, sourceTracker, taskLog, broadcast, state });
+
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
 const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast, preferenceStore });
 
@@ -2173,6 +2176,45 @@ const server = http.createServer(async (req, res) => {
     const a = visionAssist.getAnalysis(id);
     if (!a) return json(res, 404, { error: 'analysis not found' });
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
+  }
+
+  // ---- 第 14 周：离线与补传 ----
+  // 链路状态（课堂可控注入，明确标注模拟；真实断网在实物验证）
+  if (p === '/api/link' && req.method === 'GET') {
+    return json(res, 200, outbox.linkStatus());
+  }
+
+  if (p === '/api/link' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, outbox.setLink(body));
+  }
+
+  // 本地保存观测（离线 pending；在线即发）
+  if (p === '/api/outbox' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = outbox.enqueue(body);
+    return json(res, out.ok ? 200 : 507, out);
+  }
+
+  if (p === '/api/outbox' && req.method === 'GET') {
+    return json(res, 200, outbox.list());
+  }
+
+  // 受控重试
+  if (p === '/api/outbox/retry' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = outbox.retry(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 清空条目（默认保留待发送；all=true 显式丢弃全部，留痕）
+  if (p === '/api/outbox/clear' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, outbox.clear(body));
   }
 
   // ---- 第 13 周：能力路由与运行位置 ----
