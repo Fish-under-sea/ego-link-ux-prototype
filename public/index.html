@@ -48,6 +48,7 @@
     <a href="#nl"      class="pagetab" data-page="nl">语言助手</a>
     <a href="#voice"   class="pagetab" data-page="voice">语音助手</a>
     <a href="#snap"    class="pagetab" data-page="snap">环境快照</a>
+    <a href="#prompts" class="pagetab" data-page="prompts">主动询问<span id="promptBadge" class="tab-badge hidden"></span></a>
   </nav>
 
   <main class="pages">
@@ -385,6 +386,23 @@
           <input id="replayFile" type="file" accept="image/jpeg" />
           <button id="btnReplay" type="button">上传回放图像（标注 replay）</button>
         </div>
+      </div>
+    </section>
+    <!-- ==================== ⑦ 主动询问（第 9 周功能） ==================== -->
+    <section class="page" data-page="prompts">
+      <div class="card">
+        <h2>主动询问（第 9 周）</h2>
+        <p class="muted">视觉判定遮挡（或人工纠正为遮挡）时，系统主动问一次「是否重拍」。
+        你可以<b>确认</b>（立即创建重拍请求）或<b>忽略</b>；冷却时间内同类事件不重复询问，拒绝后不反复打扰。
+        正常画面不打扰。询问不是命令：只有确认才会触发采集。</p>
+        <div id="promptList" class="snap-list"><div class="empty">暂无主动询问。</div></div>
+        <h3 style="margin-top:16px">首轮完整任务测试（第 9 周）</h3>
+        <p class="muted">自动化协议级 T 用例（T01b/T03/T04/T05/T06/T08）；真人同伴测试（T12）另行组织，不补造数据。
+        第 16 周用同一 runner 跑第二轮对照。</p>
+        <div class="nl-row">
+          <button id="btnTestRun" type="button">运行首轮测试</button>
+        </div>
+        <pre id="testRunOut" class="nl-out">尚未运行。</pre>
       </div>
     </section>
     <section class="page" data-page="records">

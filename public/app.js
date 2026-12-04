@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -1845,4 +1845,57 @@ connect();
   const co = document.getElementById('btnCorrectOccluded');
   if (cu) cu.addEventListener('click', () => correct('usable'));
   if (co) co.addEventListener('click', () => correct('occluded'));
+})();
+
+/* ---------- 第 9 周：主动询问页 + 首轮测试 ---------- */
+(function initPrompts() {
+  const list = document.getElementById('promptList');
+  const badge = document.getElementById('promptBadge');
+  if (!list) return;
+  const NLJ = String.fromCharCode(10);
+  const STATUS_CN = { pending: '等待回应', confirmed: '已确认重拍', ignored: '已忽略', expired: '已过期' };
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/prompts')).json();
+      const items = d.prompts || [];
+      const pending = (d.pending || []).length;
+      if (badge) { badge.textContent = pending || ''; badge.classList.toggle('hidden', !pending); }
+      list.innerHTML = items.map((p) => {
+        const btns = p.status === 'pending'
+          ? '<button data-act="confirm" data-id="' + p.prompt_id + '">确认重拍</button> <button data-act="ignore" data-id="' + p.prompt_id + '">忽略</button>'
+          : '';
+        return '<div class="snap-item">' + p.question + ' · ' + (STATUS_CN[p.status] || p.status) +
+          ' · 触发=' + p.trigger + (p.followup_request_id ? ' · 重拍=' + p.followup_request_id : '') + ' ' + btns + '</div>';
+      }).join('') || '<div class="empty">暂无主动询问。</div>';
+      for (const b of list.querySelectorAll('button[data-act]')) {
+        b.addEventListener('click', async () => {
+          await fetch('/api/prompts/respond', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt_id: b.dataset.id, action: b.dataset.act }) });
+          refresh();
+        });
+      }
+    } catch (_) {}
+  }
+
+  const btn = document.getElementById('btnTestRun');
+  const out = document.getElementById('testRunOut');
+  if (btn) btn.addEventListener('click', async () => {
+    out.textContent = '测试运行中…';
+    try {
+      const d = await (await fetch('/api/test-run', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ round: 1, cases: ['T01b', 'T03', 'T04', 'T05', 'T06', 'T08'] }) })).json();
+      const L = ['run_id=' + d.run_id + '  版本=' + d.version,
+        '汇总：' + d.summary.passed + ' 通过 / ' + d.summary.failed + ' 失败 / ' + d.summary.skipped + ' 跳过（共 ' + d.summary.total + '）', ''];
+      for (const r of d.results) {
+        L.push((r.pass ? '✓' : (r.skip ? '○' : '✗')) + ' ' + r.case + '（' + r.ms + 'ms）');
+        L.push('  预期：' + r.expected);
+        L.push('  实际：' + r.actual + (r.skip ? '（跳过：' + r.skip + '）' : ''));
+      }
+      out.textContent = L.join(NLJ);
+    } catch (err) { out.textContent = '请求失败：' + err; }
+  });
+
+  refresh();
+  setInterval(refresh, 5000);
 })();

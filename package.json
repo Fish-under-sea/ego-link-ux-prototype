@@ -12,6 +12,7 @@
     "test:taskctl": "node test/task-control-test.js",
     "test:snapshot": "node test/snapshot-test.js",
     "test:vision": "node test/vision-test.js",
+    "test:proactive": "node test/proactive-test.js",
     "firmware:build": "cd firmware/s3eye_imu_idf && C:/Espressif/python_env/idf5.4_py3.11_env/Scripts/python.exe ../../scripts/idfwrap.py build",
     "firmware:flash": "cd firmware/s3eye_imu_idf && C:/Espressif/python_env/idf5.4_py3.11_env/Scripts/python.exe ../../scripts/idfwrap.py flash -p COM4",
     "firmware:monitor": "cd firmware/s3eye_imu_idf && C:/Espressif/python_env/idf5.4_py3.11_env/Scripts/python.exe ../../scripts/idfwrap.py monitor -p COM4",

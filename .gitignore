@@ -78,4 +78,5 @@ test/.voice-test-config.json
 test/.task-control-test-config.json
 test/.snapshot-test-config.json
 test/.vision-test-config.json
+test/.proactive-test-config.json
 data/snapshots/

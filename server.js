@@ -1641,11 +1641,27 @@ onRequestFinalHook = nlAssist.onRequestFinal;
 // 第 5 周：语音链路（ASR/TTS 适配槽 + 会话留痕）；密钥只留服务端环境变量
 const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast });
 
+// 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
+const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast });
+
 // 第 8 周：视觉推理（画面可用性/遮挡保底任务；分数语义与拒识、人工纠正）
 const visionAssist = require('./vision_assistant')({
   config, broadcast, taskLog,
   getSnapshot: (id) => SNAPSHOTS.get(id) || null,
   readSnapshotImage,
+  // 推理/纠正后交给询问管理器决定是否主动询问（第 9 周）
+  onAnalyzed: (a, trigger) => promptManager.considerAnalysis(a, trigger),
+});
+
+// 第 9 周：首轮完整任务测试（第 16 周第二轮对照复用）
+const testRunner = require('./test_runner')({
+  config, state, REQUESTS, SNAPSHOTS, createCollectRequest, cancelCollectRequest,
+  createSnapshotRequest, createReplaySnapshot, visionAssist, promptManager, readRecords, taskLog,
+  nlAssist,
+  // 测试注入：与真实板端迟到观测同路径（onObservation），不新建私有通道
+  injectLateObservation: (rid) => onObservation(rid, { acc_x_g: 0.5, acc_y_g: 0.5, acc_z_g: 0.5 }, Date.now(), (state.seq || 0) + 1, true),
+  // 1×1 测试 JPEG（协议级测试图像，非真实场景）
+  testJpegB64: '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwcJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDs0NDT/wAALCAABAAEBAREA/8QAFAABAQAAAAAAAAAAAAAAAAAAAAv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AmgAAAP/Z',
 });
 
 const server = http.createServer(async (req, res) => {
@@ -2140,6 +2156,30 @@ const server = http.createServer(async (req, res) => {
     const a = visionAssist.getAnalysis(id);
     if (!a) return json(res, 404, { error: 'analysis not found' });
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
+  }
+
+  // ---- 第 9 周：主动询问 ----
+  if (p === '/api/prompts' && req.method === 'GET') {
+    return json(res, 200, { ok: true, cooldownMs: config.promptCooldownMs || 30000, prompts: promptManager.listPrompts(20), pending: promptManager.pendingPrompts() });
+  }
+
+  // 用户回应：confirm（重拍）/ ignore（忽略，进入冷却）
+  if (p === '/api/prompts/respond' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = promptManager.respond(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // ---- 第 9 周：首轮完整任务测试（第 16 周第二轮对照复用）----
+  if (p === '/api/test-run' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, await testRunner.run(body));
+  }
+
+  if (p === '/api/test-run' && req.method === 'GET') {
+    return json(res, 200, { ok: true, runs: testRunner.listRuns(), cases: testRunner.CASE_NAMES });
   }
 
   // ---- 波特率探测 ----

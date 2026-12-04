@@ -13,7 +13,7 @@
 'use strict';
 
 module.exports = function createVisionAnalyzer(deps) {
-  const { config, getSnapshot, readSnapshotImage, taskLog, broadcast } = deps;
+  const { config, getSnapshot, readSnapshotImage, taskLog, broadcast, onAnalyzed } = deps;
 
   const ANALYSES = new Map();        // analysis_id -> analysis
   const ANALYSIS_KEEP = 50;
@@ -148,6 +148,7 @@ module.exports = function createVisionAnalyzer(deps) {
     while (ANALYSES.size > ANALYSIS_KEEP) ANALYSES.delete(ANALYSES.keys().next().value);
     if (taskLog) taskLog('vision_analyzed', { analysis_id: a.analysis_id, request_id: rid, verdict: a.result.verdict, label: a.result.label, score: a.result.score });
     pushAnalysis(a);
+    if (onAnalyzed) onAnalyzed(a, 'vision');
     return { ok: true, result: a.result, reply: a.reply, analysis_id: a.analysis_id };
   }
 
@@ -168,6 +169,7 @@ module.exports = function createVisionAnalyzer(deps) {
       '原模型结果（' + (a.result.label || '无') + '，分数 ' + (a.result.score ?? '无') + '）保留不改写，用于失败样例对照。';
     if (taskLog) taskLog('vision_corrected', { analysis_id: id, from: a.result.label, to: label });
     pushAnalysis(a);
+    if (onAnalyzed) onAnalyzed(a, 'correction');
     return { ok: true, analysis: publicAnalysis(a) };
   }
 
