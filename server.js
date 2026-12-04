@@ -2413,6 +2413,57 @@ const server = http.createServer(async (req, res) => {
     return json(res, out.ok ? 200 : 400, out);
   }
 
+  // ---- 第 18 周：现场验收清单（一次性汇总可运行性、证据与未完成项）----
+  if (p === '/api/acceptance' && req.method === 'GET') {
+    const caps = capabilityRouter.capabilities();
+    const runs = testRunner.listRuns();
+    const latest = runs[0] || null;
+    const snap = uxMetrics.snapshot();
+    return json(res, 200, {
+      ok: true,
+      version: 'course-w18',
+      at: Date.now(),
+      build: {
+        node: process.version,
+        uptime_s: Math.round((Date.now() - stats.startedAt) / 1000),
+        storage_enabled: !!config.storageEnabled,
+        expected_device_id: config.expectedDeviceId,
+      },
+      runtime: {
+        connected: !!state.connected,
+        transport: state.transport,
+        device_id: state.deviceId,
+        report_paused: !!state.reportPaused,
+        downlink: (port && port.isOpen) ? 'serial' : (wifiDownlinkActive() ? 'wifi' : null),
+      },
+      tests: {
+        recorded_runs: runs.length,
+        latest: latest ? { run_id: latest.run_id, round: latest.round, version: latest.version, summary: latest.summary } : null,
+        note: '自动化用例为协议级；真人 T12 需现场组织并登记。',
+      },
+      metrics: snap,
+      capabilities: {
+        verified: caps.filter((c) => c.verified).map((c) => c.name),
+        pending: caps.filter((c) => !c.verified).map((c) => ({ name: c.name, note: c.note })),
+      },
+      migration: {
+        module: 'migration/confirm-cancel.js',
+        scenario_proof: '温度→风扇（与视觉无关）',
+        self_test_cases: 6,
+        decoupled: true,
+      },
+      pending_items: [
+        '板端 snap_once（按需快照）固件支持',
+        '板端 stop_collect（执行中取消）固件支持',
+        '真实视觉基线 / LLM / ASR / TTS 授权服务实测',
+        '目标端（ESP-DL）运行包实物验收',
+        '真人同伴任务测试（T12）与现场小修改',
+        '真实断网/恢复（非注入）与真板数值重测',
+      ],
+      disclaimer: '本清单只陈述已有证据；未验证项列在 pending_items，不写成通过。',
+    });
+  }
+
   // ---- 波特率探测 ----
   if (p === '/api/probe' && req.method === 'POST') {
     let body = {};

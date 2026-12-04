@@ -2185,3 +2185,39 @@ connect();
   refreshUserTests();
   setInterval(refresh, 5000);
 })();
+
+/* ---------- 第 18 周：现场验收清单 ---------- */
+(function initAcceptance() {
+  const btn = document.getElementById('btnAcceptance');
+  const out = document.getElementById('acceptanceOut');
+  if (!btn || !out) return;
+  const NLJ = String.fromCharCode(10);
+  btn.addEventListener('click', async () => {
+    out.textContent = '生成中…';
+    try {
+      const d = await (await fetch('/api/acceptance')).json();
+      const L = [];
+      L.push('版本 ' + d.version + ' · 生成于 ' + new Date(d.at).toISOString());
+      L.push('运行：Node ' + d.build.node + ' · 已运行 ' + d.build.uptime_s + 's · 期望设备 ' + (d.build.expected_device_id || '未设'));
+      L.push('设备：' + (d.runtime.connected ? (d.runtime.device_id + '（' + d.runtime.transport + '）') : '未连接真实开发板') +
+        ' · 下行 ' + (d.runtime.downlink || '不可用') + (d.runtime.report_paused ? ' · 周期上报已暂停' : ''));
+      L.push('');
+      L.push('测试：已记录 ' + d.tests.recorded_runs + ' 轮' + (d.tests.latest ? ('，最近第 ' + d.tests.latest.round + ' 轮 ' + d.tests.latest.summary.passed + '/' + d.tests.latest.summary.total) : ''));
+      L.push('任务完成率：' + (d.metrics.task.completion_rate_pct == null ? '—' : d.metrics.task.completion_rate_pct + '%') +
+        ' · 设备反馈 p50 ' + (d.metrics.task.device_feedback_ms.p50 == null ? '—' : d.metrics.task.device_feedback_ms.p50 + 'ms'));
+      L.push('恢复成功率：' + (d.metrics.recovery.available ? d.metrics.recovery.recovery_success_pct + '%（counted=' + d.metrics.recovery.counted + ', skipped=' + d.metrics.recovery.skipped + '）' : d.metrics.recovery.note));
+      L.push('');
+      L.push('已验证能力：' + d.capabilities.verified.join('、'));
+      L.push('待补验能力：');
+      for (const c of d.capabilities.pending) L.push('  · ' + c.name + '：' + c.note);
+      L.push('');
+      L.push('迁移件：' + d.migration.module + '（' + d.migration.scenario_proof + '，自检 ' + d.migration.self_test_cases + ' 项）');
+      L.push('');
+      L.push('未完成项：');
+      for (const it of d.pending_items) L.push('  · ' + it);
+      L.push('');
+      L.push(d.disclaimer);
+      out.textContent = L.join(NLJ);
+    } catch (err) { out.textContent = '生成失败：' + err; }
+  });
+})();
