@@ -44,14 +44,17 @@ module.exports = function createUxMetrics(deps) {
       if (!arr) { arr = []; byReq.set(e.request_id, arr); }
       arr.push(e);
     }
-    const firstFeedback = [];
+    const accepted = [];       // created → dispatched（服务端受理，通常接近 0ms）
+    const deviceFb = [];       // created → acked / completed（设备侧首次回执或结果）
     const endToEnd = [];
     for (const [, evs] of byReq) {
       const created = evs.find((e) => e.event === 'created');
       if (!created) continue;
-      // 首次反馈 = 创建后第一次「用户可见状态变化」（已下发/已回执/完成/超时/过期/取消）
-      const fb = evs.find((e) => ['dispatched', 'acked', 'completed', 'timeout', 'expired', 'cancelled'].includes(e.event) && e.at >= created.at);
-      if (fb) firstFeedback.push(fb.at - created.at);
+      const acc = evs.find((e) => e.event === 'dispatched' && e.at >= created.at);
+      if (acc) accepted.push(acc.at - created.at);
+      // 设备侧反馈：只认设备回执或本次结果；超时/过期/取消是「没等到」，不能算设备反馈
+      const dfb = evs.find((e) => ['acked', 'completed'].includes(e.event) && e.at >= created.at);
+      if (dfb) deviceFb.push(dfb.at - created.at);
       const done = evs.find((e) => e.event === 'completed' && e.at >= created.at);
       if (done) endToEnd.push(done.at - created.at);
     }
@@ -62,8 +65,13 @@ module.exports = function createUxMetrics(deps) {
       ...buckets,
       completion_rate_pct: pct(buckets.completed, terminal),
       completion_denominator: 'completed / (completed+timeout+expired+cancelled+failed)',
-      first_feedback_definition: 'created → 首个用户可见状态变化（dispatched/acked/completed/timeout/expired/cancelled）',
-      first_feedback_ms: { n: firstFeedback.length, p50: quantile(firstFeedback, 0.5), p90: quantile(firstFeedback, 0.9) },
+      // 第 17 周修正：把「服务端受理」与「设备侧反馈」分开统计。
+      // 证据：第 16 周样本 p50=0ms 实际是 dispatched 与 created 同毫秒，
+      // 不能代表用户真正等到设备反馈的时间；混算会低估等待。
+      accepted_ms: { n: accepted.length, p50: quantile(accepted, 0.5), p90: quantile(accepted, 0.9) },
+      accepted_definition: 'created → dispatched（仅表示命令已写出/入队，不代表设备已执行）',
+      device_feedback_ms: { n: deviceFb.length, p50: quantile(deviceFb, 0.5), p90: quantile(deviceFb, 0.9) },
+      device_feedback_definition: 'created → acked 或 completed（设备侧首次回执/结果；超时、过期、取消不计入）',
       end_to_end_definition: 'created → completed（仅成功请求）',
       end_to_end_ms: { n: endToEnd.length, p50: quantile(endToEnd, 0.5), p90: quantile(endToEnd, 0.9) },
     };
@@ -95,12 +103,20 @@ module.exports = function createUxMetrics(deps) {
     const ids = ['T05', 'T06', 'T10', 'T11'];
     const rows = latest.results.filter((r) => ids.includes(r.case));
     if (!rows.length) return { available: false, note: '该轮测试未包含恢复类用例（T05/T06/T10/T11）。', run_id: latest.run_id };
-    const ok = rows.filter((r) => r.pass).length;
+    // 第 17 周修正：跳过的用例不计入分母（未验证≠失败），单独报 skipped
+    const skipped = rows.filter((r) => r.skip).length;
+    const counted = rows.filter((r) => !r.skip);
+    if (!counted.length) {
+      return { available: false, run_id: latest.run_id, round: latest.round, skipped,
+        note: '恢复类用例全部跳过（依赖未就绪），不计算成功率。' };
+    }
+    const ok = counted.filter((r) => r.pass).length;
     return {
       available: true, run_id: latest.run_id, round: latest.round,
       cases: rows.map((r) => ({ case: r.case, pass: r.pass, skip: r.skip || null })),
-      recovery_success_pct: pct(ok, rows.length),
-      note: '仅代表本轮自动化用例；含模拟依赖的用例已在结果中标注 skip/simulated。',
+      recovery_success_pct: pct(ok, counted.length),
+      counted: counted.length, skipped,
+      note: '仅代表本轮自动化用例；跳过的用例不计入分母（未验证≠失败），依赖模拟的用例已在结果中标注。',
     };
   }
 

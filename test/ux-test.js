@@ -56,6 +56,24 @@ function killStale(port) {
   } catch (_) {}
 }
 
+/* 扮演板端：轮询命令并回传新观测（指标需要真实 dispatched/acked/completed 样本） */
+function startFakeBoard() {
+  const st = { on: true, seq: 400 };
+  st.timer = setInterval(async () => {
+    if (!st.on) return;
+    try {
+      const d = await get('/api/cmd?device=' + DEVICE);
+      if (d && d.cmd === 'collect_once' && d.request_id) {
+        st.seq += 1;
+        await post('/api/data', { type: 'ack', device: DEVICE, seq: st.seq, request_id: d.request_id, status: 'received' });
+        st.seq += 1;
+        await post('/api/data', { device: DEVICE, seq: st.seq, request_id: d.request_id, acc_x_g: 0.2, acc_y_g: 0.1, acc_z_g: 0.97 });
+      }
+    } catch (_) {}
+  }, 120);
+  return st;
+}
+
 (async () => {
   console.log('第 16 周 体验指标与两轮对照 自检\n');
   killStale(PORT);
@@ -63,21 +81,25 @@ function killStale(port) {
   await sleep(1000);
   const srv = startServer(writeCfg());
   await sleep(4000);
+  const board = startFakeBoard();
+  await post('/api/data', { device: DEVICE, seq: 399, acc_x_g: 0.05, acc_y_g: 0.05, acc_z_g: 0.99 });
+  await sleep(300);
 
   // U1 指标口径：有真实请求后才计算完成率（小样本如实体现）
-  const c1 = await post('/api/collect', {});   // 无板端 → 过期/超时
-  await sleep(2000);
+  const c1 = await post('/api/collect', {});   // 板端应答 → completed
+  await sleep(1200);
   const m1 = await get('/api/metrics');
   check('U1 指标可用且口径写明分母',
     m1.ok && typeof m1.task.completion_rate_pct === 'number' && /completed \//.test(m1.task.completion_denominator),
     'rate=' + m1.task.completion_rate_pct + '% terminal=' + m1.task.terminal);
   check('U1b 小样本说明存在，不外推', m1.notes.some((n) => /小样本|协议级/.test(n)));
 
-  // U2 响应时间来自同一服务端时钟（created → 首个状态变化），中位数可算
-  check('U2 首次反馈时长有样本并可算中位数，且写明口径',
-    m1.task.first_feedback_ms.n >= 1 && typeof m1.task.first_feedback_ms.p50 === 'number' &&
-    /created → 首个用户可见状态变化/.test(m1.task.first_feedback_definition || ''),
-    JSON.stringify(m1.task.first_feedback_ms));
+  // U2 响应时间来自同一服务端时钟：受理与设备侧反馈分开，避免 0ms 低估等待
+  check('U2 受理/设备反馈分开统计且有真实样本',
+    m1.task.accepted_ms.n >= 1 && m1.task.device_feedback_ms.n >= 1 &&
+    /created → dispatched/.test(m1.task.accepted_definition || '') &&
+    /设备侧首次回执\/结果/.test(m1.task.device_feedback_definition || ''),
+    JSON.stringify({ acc: m1.task.accepted_ms, dev: m1.task.device_feedback_ms }));
 
   // U3 两轮对照：引用不存在的轮次时如实说明（不推算、不补造）
   const cmp0 = await get('/api/tests/compare?r1=9&r2=8');
@@ -135,6 +157,7 @@ function killStale(port) {
   const log = await get('/api/task-log');
   check('U10 登记事件进入任务日志', log.ok && log.entries.some((e) => e.event === 'user_test_recorded'), 'events=' + (log.entries || []).length);
 
+  board.timer && clearInterval(board.timer);
   srv.kill();
   console.log(`\n结果: ${pass} 通过, ${fail} 失败`);
   process.exit(fail ? 1 : 0);

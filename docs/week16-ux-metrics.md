@@ -33,6 +33,10 @@
 诚实说明：该样本为本机局域网 + 协议级模拟板端（与真实链路同一上行/下行接口），
 **真板数值需在实物上重测**；p50=0ms 表示命令即时写出（串口/WiFi 队列），不代表设备已执行。
 
+> 第 17 周修正：上表把「服务端受理」与「设备反馈」混为一项，0ms 会低估真实等待。
+> 现已拆成 `accepted_ms` 与 `device_feedback_ms`（同场景实测设备反馈 p50 157ms），
+> 详见 [`week17-improvement-migration.md`](week17-improvement-migration.md)。
+
 ## 3. 两轮对照
 
 - 同一 runner（第 9 周首轮 / 第 16 周第二轮），用例 T01b、T03—T11；

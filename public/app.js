@@ -2109,7 +2109,8 @@ connect();
         ' / 取消 ' + d.task.cancelled + ' / 失败 ' + d.task.failed + '）');
       L.push('任务完成率：' + (d.task.completion_rate_pct == null ? '—（无终态样本）' : d.task.completion_rate_pct + '%') +
         '   口径：' + d.task.completion_denominator);
-      L.push('首次反馈 p50/p90：' + fmtMs(d.task.first_feedback_ms) + '   口径：' + d.task.first_feedback_definition);
+      L.push('受理（created→dispatched）p50/p90：' + fmtMs(d.task.accepted_ms) + '   口径：' + d.task.accepted_definition);
+      L.push('设备反馈（created→acked/completed）p50/p90：' + fmtMs(d.task.device_feedback_ms) + '   口径：' + d.task.device_feedback_definition);
       L.push('端到端完成 p50/p90：' + fmtMs(d.task.end_to_end_ms) + '   口径：' + d.task.end_to_end_definition);
       L.push('');
       L.push('【提醒】创建 ' + d.prompts.prompts_created + ' 次，抑制 ' + d.prompts.prompts_suppressed + ' 次，抑制比 ' +
