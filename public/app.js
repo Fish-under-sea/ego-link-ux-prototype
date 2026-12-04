@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -1898,4 +1898,41 @@ connect();
 
   refresh();
   setInterval(refresh, 5000);
+})();
+
+/* ---------- 第 10 周：多源状态页 ---------- */
+(function initSources() {
+  const grid = document.getElementById('sourcesGrid');
+  if (!grid) return;
+  const CN = { imu: '惯性（IMU）', gnss: '定位（GNSS）', network: '网络', vision: '视觉' };
+  const STATE_CN = { not_attempted: '未尝试', fresh: '成功（新鲜）', stale: '陈旧（保留旧值）', no_fix: '无有效解', failed: '失败' };
+  const STATE_CLS = { not_attempted: 'st-none', fresh: 'st-ok', stale: 'st-stale', no_fix: 'st-warn', failed: 'st-err' };
+
+  function fmtAge(ms) {
+    if (ms == null) return '—';
+    if (ms < 1000) return ms + ' ms';
+    if (ms < 60000) return (ms / 1000).toFixed(1) + ' s';
+    return (ms / 60000).toFixed(1) + ' min';
+  }
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/sources')).json();
+      grid.innerHTML = Object.values(d.sources || {}).map((s) => {
+        const val = s.last_value ? JSON.stringify(s.last_value) : '（无有效值，不补造）';
+        return '<div class="source-card ' + (STATE_CLS[s.state] || '') + '">' +
+          '<div class="src-head"><b>' + (CN[s.source] || s.source) + '</b><span class="src-state">' + (STATE_CN[s.state] || s.state) + '</span></div>' +
+          '<div class="src-kv">数据年龄：' + fmtAge(s.age_ms) + '（新鲜阈值 ' + fmtAge(s.fresh_ms) + '）</div>' +
+          '<div class="src-kv">观测时间：' + (s.observed_at ? new Date(s.observed_at).toISOString() : '—') + '</div>' +
+          '<div class="src-kv">最后有效值：' + val + '</div>' +
+          (s.last_observed_at ? '<div class="src-kv">最后有效观测：' + new Date(s.last_observed_at).toISOString() + '</div>' : '') +
+          (s.error ? '<div class="src-kv">错误：' + s.error + '</div>' : '') +
+          (s.note ? '<div class="src-note">' + s.note + '</div>' : '') +
+          '<div class="src-kv">来源：' + s.source_kind + ' · 尝试 ' + s.attempts + ' 次 · 补传 ' + s.backfill_count + ' 条</div>' +
+          '</div>';
+      }).join('');
+    } catch (_) {}
+  }
+  refresh();
+  setInterval(refresh, 2000);
 })();

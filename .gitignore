@@ -79,4 +79,5 @@ test/.task-control-test-config.json
 test/.snapshot-test-config.json
 test/.vision-test-config.json
 test/.proactive-test-config.json
+test/.multisource-test-config.json
 data/snapshots/

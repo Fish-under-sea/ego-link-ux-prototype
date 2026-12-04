@@ -467,3 +467,16 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 .snap-view { margin: 10px 0; min-height: 60px; }
 .snap-list { display: flex; flex-direction: column; gap: 4px; font-size: 12px; margin-top: 8px; }
 .snap-item { padding: 4px 8px; border: 1px solid var(--line, #333); border-radius: 6px; }
+
+/* ---------- 第 10 周：多源状态 ---------- */
+.sources-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin: 10px 0; }
+.source-card { border: 1px solid var(--line, #333); border-radius: 8px; padding: 10px; font-size: 12px; }
+.src-head { display: flex; justify-content: space-between; margin-bottom: 6px; }
+.src-state { font-weight: 600; }
+.st-ok .src-state { color: #3fb950; }
+.st-stale .src-state { color: #d29922; }
+.st-warn .src-state { color: #db6d28; }
+.st-err .src-state { color: #e5534b; }
+.st-none .src-state { opacity: .6; }
+.src-kv { margin: 2px 0; word-break: break-all; }
+.src-note { margin-top: 6px; opacity: .8; }

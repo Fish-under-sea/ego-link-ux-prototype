@@ -49,6 +49,7 @@
     <a href="#voice"   class="pagetab" data-page="voice">语音助手</a>
     <a href="#snap"    class="pagetab" data-page="snap">环境快照</a>
     <a href="#prompts" class="pagetab" data-page="prompts">主动询问<span id="promptBadge" class="tab-badge hidden"></span></a>
+    <a href="#sources" class="pagetab" data-page="sources">多源状态</a>
   </nav>
 
   <main class="pages">
@@ -403,6 +404,18 @@
           <button id="btnTestRun" type="button">运行首轮测试</button>
         </div>
         <pre id="testRunOut" class="nl-out">尚未运行。</pre>
+      </div>
+    </section>
+    <!-- ==================== ⑧ 多源状态（第 10 周功能） ==================== -->
+    <section class="page" data-page="sources">
+      <div class="card">
+        <h2>多源观测与当前状态（第 10 周）</h2>
+        <p class="muted">各传感源<b>异步独立</b>采集，按观测时间与有效性关联。
+        区分 <b>未尝试 / 成功 / 陈旧 / 无有效解(no_fix) / 失败</b>；陈旧保留最后值与原时间，不判故障；
+        no_fix 不等于模块故障；补传按原观测时间解释为历史，不冒充当前。缺失源不补造数据。</p>
+        <div id="sourcesGrid" class="sources-grid"><div class="empty">加载中…</div></div>
+        <p class="hint">GNSS/网络事件经 <code>/api/source-event</code> 上报（板端固件或脱敏回放，来源标注 live/replay）；
+        IMU 走既有数据帧；视觉来自第 8 周分析。本板无 GNSS 模块——定位源用于时序教学（回放），如实标注。</p>
       </div>
     </section>
     <section class="page" data-page="records">

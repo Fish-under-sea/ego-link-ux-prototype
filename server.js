@@ -1377,6 +1377,10 @@ function handleLine(line, source) {
     onObservation(others.request_id, disp, recvTs, state.seq);
   }
 
+  // 第 10 周：补传标记（backfill=true）——按原观测时间记为历史，不刷新当前状态
+  const backfill = others.backfill === true || others.backfill === 1 || others.backfill === 'true';
+  sourceTracker.onImuFrame({ boardTs: state.boardTs, recvTs, fields: disp, backfill });
+
   // 持久化：一帧真实观测 -> 一条记录（含板端时间与服务端接收时间，用于时间核对）
   storageSeq++;
   const skew = (state.boardTs != null) ? (state.boardTs - recvTs) : null;
@@ -1392,6 +1396,7 @@ function handleLine(line, source) {
     board_iso: state.boardIso,
     skew_ms: skew,
     fields: disp,
+    backfill: backfill || undefined,   // 第 10 周：补传观测留痕（原观测时间解释）
   };
   appendRecord(record);
 
@@ -1641,6 +1646,9 @@ onRequestFinalHook = nlAssist.onRequestFinal;
 // 第 5 周：语音链路（ASR/TTS 适配槽 + 会话留痕）；密钥只留服务端环境变量
 const voiceAssist = require('./voice_assistant')({ config, nlAssist, broadcast });
 
+// 第 10 周：多源观测与当前状态（观测 ≠ 状态；未尝试/失败/成功/陈旧/no_fix）
+const sourceTracker = require('./source_tracker')({ config, taskLog, broadcast });
+
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
 const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast });
 
@@ -1650,7 +1658,7 @@ const visionAssist = require('./vision_assistant')({
   getSnapshot: (id) => SNAPSHOTS.get(id) || null,
   readSnapshotImage,
   // 推理/纠正后交给询问管理器决定是否主动询问（第 9 周）
-  onAnalyzed: (a, trigger) => promptManager.considerAnalysis(a, trigger),
+  onAnalyzed: (a, trigger) => { promptManager.considerAnalysis(a, trigger); sourceTracker.onVisionAnalyzed(a); },
 });
 
 // 第 9 周：首轮完整任务测试（第 16 周第二轮对照复用）
@@ -2158,6 +2166,20 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
   }
 
+  // ---- 第 10 周：多源状态 ----
+  // 各源独立状态与数据年龄（未尝试/失败/成功/陈旧/no_fix）
+  if (p === '/api/sources' && req.method === 'GET') {
+    return json(res, 200, { ok: true, serverTime: Date.now(), sources: sourceTracker.allSources() });
+  }
+
+  // 通用源事件：gnss / network / vision（ok | no_fix | error）
+  if (p === '/api/source-event' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = sourceTracker.onSourceEvent(body);
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
   // ---- 第 9 周：主动询问 ----
   if (p === '/api/prompts' && req.method === 'GET') {
     return json(res, 200, { ok: true, cooldownMs: config.promptCooldownMs || 30000, prompts: promptManager.listPrompts(20), pending: promptManager.pendingPrompts() });
@@ -2373,6 +2395,7 @@ wss.on('connection', (ws) => {
 /* 下行通道变化时主动推送：板端开始 / 停止经 WiFi 轮询取命令 */
 let lastDownlinkKind = null;
 setInterval(() => {
+  sourceTracker.tick();   // 第 10 周：各源新鲜度重算（fresh 超龄 → stale）
   const kind = (port && port.isOpen) ? 'serial' : (wifiDownlinkActive() ? 'wifi' : null);
   if (kind !== lastDownlinkKind) {
     lastDownlinkKind = kind;
