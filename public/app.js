@@ -1059,7 +1059,7 @@ async function loadHelp() {
 
 // ---------------------------------------------------------------- 分页路由
 // 单页应用 + hash 路由：地址栏 #live / #collect / #records，刷新不丢页面。
-const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources'];
+const PAGES = ['live', 'collect', 'help', 'cam', 'records', 'nl', 'voice', 'snap', 'prompts', 'sources', 'caps'];
 function showPage(name) {
   if (!PAGES.includes(name)) name = 'live';
   S.page = name;
@@ -2004,4 +2004,38 @@ connect();
     refreshCtx();
     setInterval(refreshCtx, 3000);
   }
+})();
+
+/* ---------- 第 13 周：能力与运行位置页 ---------- */
+(function initCaps() {
+  const grid = document.getElementById('capsGrid');
+  const tag = document.getElementById('capOfflineTag');
+  if (!grid) return;
+  const LOC_CN = { device: '设备端', edge: '近端边缘', server: '服务器' };
+
+  async function refresh() {
+    try {
+      const d = await (await fetch('/api/capabilities')).json();
+      if (tag) tag.textContent = d.simulatedOffline ? '⚠ 模拟断外网中' : '联网正常';
+      grid.innerHTML = (d.capabilities || []).map((c) =>
+        '<div class="source-card ' + (c.available ? 'st-ok' : 'st-err') + '">' +
+        '<div class="src-head"><b>' + c.desc + '</b><span class="src-state">' + (c.available ? '可用' : '不可用') + '</span></div>' +
+        '<div class="src-kv">位置：' + (LOC_CN[c.location] || c.location) + (c.network ? ' · 依赖外网' : ' · 离线可用') + '</div>' +
+        '<div class="src-kv">验证：' + (c.verified ? '已验证' : '待补验') + '</div>' +
+        '<div class="src-note">' + (c.note || '') + '</div></div>'
+      ).join('');
+      const inf = await (await fetch('/api/device-inference')).json();
+      const out = document.getElementById('inferOut');
+      if (out) out.textContent = (inf.records || []).map((r) =>
+        r.id + ' · ' + r.device + ' · ' + r.model + ' · ' + (LOC_CN[r.location] || r.location) +
+        ' · label=' + r.label + ' score=' + r.score + ' · ' + r.latency_ms + 'ms · verified=' + r.verified + '\n  ' + r.note
+      ).join('\n') || '暂无记录。';
+    } catch (_) {}
+  }
+  const off = document.getElementById('btnSimOffline');
+  const on = document.getElementById('btnSimOnline');
+  if (off) off.addEventListener('click', async () => { await fetch('/api/capabilities/simulate-offline', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"offline":true}' }); refresh(); });
+  if (on) on.addEventListener('click', async () => { await fetch('/api/capabilities/simulate-offline', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"offline":false}' }); refresh(); });
+  refresh();
+  setInterval(refresh, 4000);
 })();

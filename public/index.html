@@ -50,6 +50,7 @@
     <a href="#snap"    class="pagetab" data-page="snap">环境快照</a>
     <a href="#prompts" class="pagetab" data-page="prompts">主动询问<span id="promptBadge" class="tab-badge hidden"></span></a>
     <a href="#sources" class="pagetab" data-page="sources">多源状态</a>
+    <a href="#caps"    class="pagetab" data-page="caps">能力与位置</a>
   </nav>
 
   <main class="pages">
@@ -432,6 +433,22 @@
         <pre id="contextOut" class="nl-out">加载中…</pre>
         <p class="hint">GNSS/网络事件经 <code>/api/source-event</code> 上报（板端固件或脱敏回放，来源标注 live/replay）；
         IMU 走既有数据帧；视觉来自第 8 周分析。本板无 GNSS 模块——定位源用于时序教学（回放），如实标注。</p>
+      </div>
+    </section>
+    <!-- ==================== ⑨ 能力与运行位置（第 13 周功能） ==================== -->
+    <section class="page" data-page="caps">
+      <div class="card">
+        <h2>能力路由与运行位置（第 13 周）</h2>
+        <p class="muted">每项能力标注运行位置（<b>设备端 / 近端边缘 / 服务器</b>）与验证状态。
+        断外网后本地基础能力仍可用，联网增强如实标不可用；电脑推理只算近端边缘验证，不认定端侧部署完成。</p>
+        <div class="nl-row">
+          <button id="btnSimOffline" type="button">模拟断外网</button>
+          <button id="btnSimOnline" type="button">恢复联网</button>
+          <span id="capOfflineTag" class="tag">联网正常</span>
+        </div>
+        <div id="capsGrid" class="sources-grid"><div class="empty">加载中…</div></div>
+        <h3 style="margin-top:16px">目标端推理接入记录</h3>
+        <pre id="inferOut" class="nl-out">暂无记录。板端/近端经 /api/device-inference 上报；实物验收前 verified=false。</pre>
       </div>
     </section>
     <section class="page" data-page="records">

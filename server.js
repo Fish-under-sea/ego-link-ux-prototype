@@ -1655,6 +1655,9 @@ const contextEngine = require('./context_engine')({ config, sourceTracker, taskL
 // 第 12 周：显式偏好（确认/纠正/忽略/稍后/恢复默认；版本与回退）
 const preferenceStore = require('./preference_store')({ config, taskLog, broadcast });
 
+// 第 13 周：能力路由与运行位置清单（设备端/近端边缘/服务器；断网降级）
+const capabilityRouter = require('./capability_router')({ config, state, taskLog, broadcast });
+
 // 第 9 周：视觉事件 → 主动询问（确认/忽略/冷却；拒绝后不反复打扰）
 const promptManager = require('./prompt_manager')({ config, createSnapshotRequest, taskLog, broadcast, preferenceStore });
 
@@ -2170,6 +2173,36 @@ const server = http.createServer(async (req, res) => {
     const a = visionAssist.getAnalysis(id);
     if (!a) return json(res, 404, { error: 'analysis not found' });
     return json(res, 200, { analysis: { analysis_id: a.analysis_id, created_at: a.created_at, result: a.result, reply: a.reply, correction: a.correction || null } });
+  }
+
+  // ---- 第 13 周：能力路由与运行位置 ----
+  if (p === '/api/capabilities' && req.method === 'GET') {
+    return json(res, 200, { ok: true, simulatedOffline: capabilityRouter.isOffline(), capabilities: capabilityRouter.capabilities() });
+  }
+
+  if (p === '/api/capabilities/route' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    const out = capabilityRouter.route(String(body.task || ''));
+    return json(res, out.ok ? 200 : 400, out);
+  }
+
+  // 课堂可控断网注入（明确标注模拟；真实断网测试在实物上进行）
+  if (p === '/api/capabilities/simulate-offline' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, capabilityRouter.setOffline(body.offline));
+  }
+
+  // 目标端推理接入记录（device/edge；verified=false 直至实物验收）
+  if (p === '/api/device-inference' && req.method === 'POST') {
+    let body = {};
+    try { body = JSON.parse((await readBody(req)) || '{}'); } catch (_) {}
+    return json(res, 200, capabilityRouter.recordInference(body));
+  }
+
+  if (p === '/api/device-inference' && req.method === 'GET') {
+    return json(res, 200, { ok: true, records: capabilityRouter.listInference() });
   }
 
   // ---- 第 12 周：用户偏好 ----
